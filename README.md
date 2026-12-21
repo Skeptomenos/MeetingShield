@@ -2,6 +2,24 @@
 
 Meeting Shield is a native macOS app that connects to Google Calendar and shows high-visibility, full-screen alerts before meetings start. It is designed for people who miss regular notifications because they are hyper-focused, switching context, or dealing with time blindness.
 
+## Rune on macOS
+
+The Rust/Rune rewrite is in progress. Swift remains the reference. For a synthetic preview, run `cargo run --locked -- --demo`. No Google setup is needed. See [isolated verification](docs/QUALITY.md#rune-verification) for repeatable checks.
+
+### Connect Google Calendar in Rune
+
+`cargo run --locked` starts the production runtime. It can access local state, Keychain and Google services. Use this path only for an intentional live connection.
+
+1. Use a Google Cloud project with the Calendar API enabled and a **Desktop app** OAuth client. In Testing mode, allow the intended test account.
+2. Download the **Desktop app** client JSON from Google Cloud. Keep it outside the repository. In **Settings → Calendars → Google credentials**, choose **Choose JSON file…** and select the local file (up to 64 KiB).
+3. Choose **Connect Google Calendar**, complete browser consent for read-only access and select calendars. For another account, choose **Add account** in the Calendars heading.
+
+Rune reads the file locally and saves only the public client ID from it. The file is never uploaded. **Choose the file again after each restart** to use its client secret. Cancelling or choosing an invalid file keeps the previous client.
+
+For ID-only setup, use **Manual client ID → Apply**. Apply an empty ID to disable the provider. Never paste the secret into this field. See [Rune configuration](docs/TECH.md#rune-rewrite) for the optional paired environment settings.
+
+Reconnect each Swift account in Rune. The apps use separate Keychain services. Live Google sign-in and sync, notification delivery and multi-display alerts still need verification. Keep using the reference app for meetings you rely on.
+
 ## Product Direction
 
 The app should run quietly from the menu bar, watch upcoming Google Calendar events, detect video meeting links, and interrupt the screen when a meeting is close. The alert should make the next action obvious: join, snooze, or dismiss.
@@ -47,7 +65,7 @@ Build a small native prototype that:
 
 After that works, wire in Google Calendar OAuth and real event polling.
 
-## Current MVP
+## Swift reference MVP
 
 The September 8 native redesign puts Settings in four panes: **Calendars**, **Alerts**, **Menu bar**, and **General**. Account management lives beside each account’s calendars. Each calendar has one mode: Alerts & agenda, Agenda only, or Off. Aliases and browser overrides open on demand; changing a mode preserves those settings.
 
@@ -74,7 +92,7 @@ The app now has a SwiftPM-first native macOS implementation:
 
 Google OAuth requires a Google Desktop OAuth client. Installed private dogfood builds can include the client ID and desktop client secret in `Info.plist`; local development builds can provide them through `MEETING_SHIELD_GOOGLE_CLIENT_ID` / `MEETING_SHIELD_GOOGLE_CLIENT_SECRET` or `.local/google-oauth-client-id` / `.local/google-oauth-client-secret`. The app computes the loopback redirect URI during each connection attempt, so users do not type a redirect URI.
 
-## Google Cloud Test App Setup
+## Google Cloud Test App Setup for Swift
 
 Use this for private dogfooding and live MVP validation:
 
@@ -88,7 +106,9 @@ Use this for private dogfooding and live MVP validation:
 
 The connection flow follows [Google's installed desktop guidance](https://developers.google.com/identity/protocols/oauth2/native-app): open the system browser, listen briefly on `127.0.0.1` using a random available port, include a PKCE challenge, receive the authorization code on the local loopback callback, then exchange it for tokens.
 
-## Build, Run, Test
+## Combined validation and Swift commands
+
+`./script/validate.sh` includes Rust checks and headless Rune surfaces. The remaining commands below target the Swift reference.
 
 ```bash
 ./script/validate.sh
@@ -102,7 +122,7 @@ swift build
 
 There is no Xcode project in this MVP. Use SwiftPM commands unless an Xcode project is added later for signing, assets, notarization, or distribution packaging.
 
-### Native runtime regression
+### Swift native runtime regression
 
 The full gate builds, tests, assembles the app, runs entrypoint smoke, exercises five native Join/fallback scenarios, and checks drift. Tests and smoke use fresh isolated homes so default local stores do not change app data in the user's home. The native stage needs an interactive Mac with WindowServer and valid bundle identity. It shows synthetic windows for about 80 seconds, uses fresh isolated app homes, and records browser requests without opening them. It does not connect accounts, request notification permission, or replace the installed app.
 

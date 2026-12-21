@@ -1,0 +1,37 @@
+{
+  "cachedAt": 790160400,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "evt-team-sync",
+      "calendarID": "primary",
+      "calendarDisplayName": "Primary",
+      "accountID": "synthetic-account-b",
+      "accountDisplayName": "Side project",
+      "iCalUID": "evt-team-sync@example.invalid",
+      "recurringEventID": null,
+      "originalStartDate": null,
+      "title": "Synthetic legacy meeting",
+      "startDate": 790164000,
+      "endDate": 790167600,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "needsAction",
+      "busyState": "busy",
+      "isAllDay": false,
+      "organizerDomain": "example.invalid",
+      "attendeeDomains": [
+        "example.invalid",
+        "partner.example.invalid"
+      ],
+      "location": null,
+      "meetingRoom": null,
+      "eventDescription": null,
+      "conferenceLinks": [],
+      "htmlLink": "https://calendar.google.com/calendar/event?eid=dGVhbS1zeW5j",
+      "updatedAt": 790120000,
+      "isFromCache": true
+    }
+  ]
+}

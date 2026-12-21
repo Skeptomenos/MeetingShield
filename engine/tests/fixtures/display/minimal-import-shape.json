@@ -1,0 +1,21 @@
+{
+  "cachedAt": 790160400,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "evt",
+      "calendarID": "a::p",
+      "accountID": "a",
+      "title": "Synthetic",
+      "startDate": 790160400,
+      "endDate": 790161300,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [],
+      "conferenceLinks": []
+    }
+  ]
+}

@@ -1,15 +1,16 @@
 # Meeting Shield index
 
-Reconciled: 2026-09-12. GitHub PRs and Linear were checked for the workstreams below. Core reliability PR #242 merged at `77fcf7a3` and native redesign PR #247 merged at `e2ae2f1a` on September 12. Both are available on main. Code integration does not close broader installed-app acceptance or deferred work.
+Reconciled: 2026-12-20 for the local Rune checkout. The September 12 GitHub and Linear check covered core reliability PR #242 (merged at `77fcf7a3`) and native redesign PR #247 (merged at `e2ae2f1a`). Code integration does not close broader installed-app acceptance or deferred work.
 
 ## Continue work
 
 | Workstream | Plan and checkout | Tracking |
 | --- | --- | --- |
+| Rune rewrite | [Rune plan](_planning/plans/rune-rewrite.md), `apps/meeting-shield/rune-rewrite` | DEV-437 |
 | Core reliability | [Core plan](_planning/plans/2026-08-31-close-capability-and-reliability-gaps.md), available on main | DEV-151; [merged PR #242](https://github.com/Skeptomenos/ai-dev/pull/242) |
 | Native redesign | [Redesign plan](_planning/plans/2026-09-07-native-redesign.md), available on main | DEV-172; [merged PR #247](https://github.com/Skeptomenos/ai-dev/pull/247), includes merged #242 |
 
-Both plans are on main. Original worktrees remain available through `git worktree list`; verify their heads before reuse. For work on either stream, read its current plan and follow its evidence links. Keep scope, decisions, open acceptance and next actions in that plan; findings and run records belong in its linked dated `_planning/` evidence files. Confirm current branch and tracker state before continuing. For a distinct workstream that needs a durable plan, use `_planning/plans/` and add its pointer here.
+The core and redesign plans are on main. Check `git worktree list` and verify heads before reuse. Read the applicable plan and follow its evidence links. Keep scope, decisions, open acceptance and next actions in that plan; findings and run records belong in its linked dated `_planning/` evidence files. Confirm current branch and tracker state before continuing. For a distinct workstream that needs a durable plan, use `_planning/plans/` and add its pointer here.
 
 Private `_planning/` content is stripped from public splits. Obtain the applicable private plan before continuing its acceptance work; older plans do not substitute for it.
 
@@ -18,6 +19,7 @@ Private `_planning/` content is stripped from public splits. Obtain the applicab
 | Task | Source |
 | --- | --- |
 | Understand the product and setup | [README](README.md) |
+| Preview Rune or configure Google | [Rune setup and reconnect](README.md#rune-on-macos), [runtime isolation](docs/TECH.md#rune-rewrite), [verification](docs/QUALITY.md#rune-verification) |
 | Change intended product behavior | [Product brief](_planning/product-brief.md), relevant [specification](_planning/product-spec.md) sections |
 | Change architecture or macOS integration | Relevant sections of [technical constraints](docs/TECH.md) |
 | Select behavioral verification | [Quality matrix and failure/privacy requirements](docs/QUALITY.md) |

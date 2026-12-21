@@ -1,0 +1,499 @@
+{
+  "cases" : [
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "662d687acfe760e156042f05cbaed6403ffabdf1fcbae3ad4bc0754314421165",
+      "links" : [
+
+      ],
+      "name" : "plain timed meeting",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+          "https://meet.google.com/abc-defg-hij"
+        ],
+        "eventType" : "default",
+        "meetingRoom" : "BER - R99 - Boardroom",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "dd01fc5562984a852810d6595dd309acd2e6ca7728cd7d00d985467e64aa973b",
+      "links" : [
+        "https://meet.google.com/abc-defg-hij"
+      ],
+      "name" : "room and conference metadata",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "meetingRoom" : "Synthetic room B",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "54b2a8501033680b986d8b7a00ff480e0e8bf639fd97093dce4e100849ab4fb5",
+      "links" : [
+
+      ],
+      "name" : "different room, same times",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200.75,
+      "endString" : "2026-01-15T09:30:00.750Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "2cdd2ffccebb059f5259de7f252ada1788aaa7c8bb8eb1c4f3e4015ad27528d1",
+      "links" : [
+
+      ],
+      "name" : "quarter-second references",
+      "startReference" : 790160400.25,
+      "startString" : "2026-01-15T09:00:00.250Z"
+    },
+    {
+      "endReference" : 790162200.0005,
+      "endString" : "2026-01-15T09:30:00.001Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "455a77155b04702f8e1429e34ab99751049c3ca59805a50e619f4d703ca466fa",
+      "links" : [
+
+      ],
+      "name" : "sub-second references at the millisecond boundary",
+      "startReference" : 790160400.9999,
+      "startString" : "2026-01-15T09:00:01.000Z"
+    },
+    {
+      "endReference" : 790162200.0004998,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "662d687acfe760e156042f05cbaed6403ffabdf1fcbae3ad4bc0754314421165",
+      "links" : [
+
+      ],
+      "name" : "fraction just below half a millisecond",
+      "startReference" : 790160400.0004998,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200.0005,
+      "endString" : "2026-01-15T09:30:00.001Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "2267f485700037f1d86d40ba595ee077595b3e564ea6ad9da0e85cc2303a8872",
+      "links" : [
+
+      ],
+      "name" : "fraction at half a millisecond",
+      "startReference" : 790160400.0005,
+      "startString" : "2026-01-15T09:00:00.001Z"
+    },
+    {
+      "endReference" : 790162200.9995,
+      "endString" : "2026-01-15T09:30:01.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "d995fa63f41c9fbf88a46ea651371231bbd03057630a2266c864139c0e4af9d5",
+      "links" : [
+
+      ],
+      "name" : "fraction at a carried half millisecond",
+      "startReference" : 790160400.9995,
+      "startString" : "2026-01-15T09:00:01.000Z"
+    },
+    {
+      "endReference" : 790162200.100002,
+      "endString" : "2026-01-15T09:30:00.100Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "6bb40e350ae8438ff7ce38778dda033bc05f5742f5e03d9fd51afd52157833e5",
+      "links" : [
+
+      ],
+      "name" : "references below one millisecond",
+      "startReference" : 790160400.100001,
+      "startString" : "2026-01-15T09:00:00.100Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "location" : "Join at meet.google.com/abc-defg-hij",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "d85a61616cc817fc8606345e58011605f61da219750f7b8422bfcf72b6b7dd6b",
+      "links" : [
+        "https://meet.google.com/abc-defg-hij"
+      ],
+      "name" : "link from location",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "description" : "Join: https://company.zoom.us/j/123\nBackup: https://teams.microsoft.com/l/meetup-join/abc\nNotes: https://example.com/docs",
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "cff64df5bbdcca37fd008684c50941cccffac3f9e6e72f21c85a544c27e6d4fa",
+      "links" : [
+        "https://company.zoom.us/j/123",
+        "https://teams.microsoft.com/l/meetup-join/abc"
+      ],
+      "name" : "links from description",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "description" : "Join https://meet.google.com/abc-defg-hij",
+        "eventType" : "default",
+        "location" : "meet.google.com/abc-defg-hij",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "d85a61616cc817fc8606345e58011605f61da219750f7b8422bfcf72b6b7dd6b",
+      "links" : [
+        "https://meet.google.com/abc-defg-hij"
+      ],
+      "name" : "same link in location and description",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+          "https://meet.google.com/abc-defg-hij"
+        ],
+        "description" : "Backup: https://zoom.us/j/999",
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "cdf9c93f4b7d781fdaa048fd38dd0c267ea9b7a54232e3234348bb848031391c",
+      "links" : [
+        "https://meet.google.com/abc-defg-hij",
+        "https://zoom.us/j/999"
+      ],
+      "name" : "conference metadata sorts ahead of the description",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "description" : "https://zoom.us/j/1 and https://meet.google.com/abc-defg-hij",
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "9546b3d8a11486e04accd64e20e93d13e4d384ef50bda885ee0ff6c782a9b839",
+      "links" : [
+        "https://meet.google.com/abc-defg-hij",
+        "https://zoom.us/j/1"
+      ],
+      "name" : "two links from one description",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Café planning — 日本語 🎉"
+      },
+      "fingerprint" : "fce2b41cc7e847234c9d2e6a0ff4dab5bfb01d57adec77bb78184ee76015ad53",
+      "links" : [
+
+      ],
+      "name" : "unicode title",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "meetingRoom" : "",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "662d687acfe760e156042f05cbaed6403ffabdf1fcbae3ad4bc0754314421165",
+      "links" : [
+
+      ],
+      "name" : "empty room and absent room hash alike",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "focusTime",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "82032d439b2cb996ac8498beb36855d68e78749c2faccfb358d82d08df69782d",
+      "links" : [
+
+      ],
+      "name" : "focus time",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "declined",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "5dd88209c3559c4e75ac7f72813d289109c1d762f6e52030cc6dde3f12cfe1c5",
+      "links" : [
+
+      ],
+      "name" : "declined",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162201,
+      "endString" : "2026-01-15T09:30:01.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "d995fa63f41c9fbf88a46ea651371231bbd03057630a2266c864139c0e4af9d5",
+      "links" : [
+
+      ],
+      "name" : "one second later",
+      "startReference" : 790160401,
+      "startString" : "2026-01-15T09:00:01.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::secondary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "ae4078551c6013c12cc3b6940597285ce7a4ca3573e789c4788405fd265af266",
+      "links" : [
+
+      ],
+      "name" : "same title on another calendar",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review, revised"
+      },
+      "fingerprint" : "030bb987a927a3fa94c95154b2241fc2d620e754813f66fd30a3abf0fbddb2a2",
+      "links" : [
+
+      ],
+      "name" : "retitled",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    },
+    {
+      "endReference" : -0.25,
+      "endString" : "2000-12-31T23:59:59.750Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "7b77cc0876e28f1f6090df8a7084e0ec62ebce5351ced8faea9d74150c3e027a",
+      "links" : [
+
+      ],
+      "name" : "before the reference date",
+      "startReference" : -1.5,
+      "startString" : "2000-12-31T23:59:58.500Z"
+    },
+    {
+      "endReference" : -0.0005,
+      "endString" : "2001-01-01T00:00:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Synthetic design review"
+      },
+      "fingerprint" : "b71e846e0349636cae99986ee2dfd353b80b14e15d1814183ac5081153b2e928",
+      "links" : [
+
+      ],
+      "name" : "negative sub-millisecond references",
+      "startReference" : -1.0005,
+      "startString" : "2000-12-31T23:59:59.000Z"
+    },
+    {
+      "endReference" : 790162200,
+      "endString" : "2026-01-15T09:30:00.000Z",
+      "event" : {
+        "calendar" : "synthetic-account::primary",
+        "conference" : [
+
+        ],
+        "eventType" : "default",
+        "rsvp" : "accepted",
+        "title" : "Untitled event"
+      },
+      "fingerprint" : "76b3f041898bf006485c17542777043eef84fcc1352f10b530df89b4cec7f5cd",
+      "links" : [
+
+      ],
+      "name" : "untitled fallback title",
+      "startReference" : 790160400,
+      "startString" : "2026-01-15T09:00:00.000Z"
+    }
+  ],
+  "generator" : "engine/tests/fixtures/material/SwiftMaterialFingerprintGenerator.swift",
+  "referenceEpochUnixSeconds" : 978307200,
+  "swiftVersion" : "swift-driver version: 1.168.6 Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)"
+}

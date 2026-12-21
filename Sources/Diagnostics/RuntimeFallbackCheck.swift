@@ -57,6 +57,16 @@ final class RuntimeFallbackCheck {
     }
 
     private func verify(_ scenario: Scenario) async throws {
+        // The script drives the controller directly. A real hold on the remaining alert
+        // otherwise dismisses it during the ten-second fallback, changing the expected set.
+        guard let monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown],
+            handler: { event in
+                event.type == .keyDown && event.modifierFlags.contains(.command) ? event : nil
+            }
+        ) else { throw Failure(code: "input_monitor_unavailable") }
+        defer { NSEvent.removeMonitor(monitor) }
+        try requireInputIsolation()
         let root = FileManager.default.homeDirectoryForCurrentUser
         let domain = "com.skeptomenos.meetingshield.runtime.\(UUID().uuidString)"
         defaultsDomain = domain
@@ -147,6 +157,27 @@ final class RuntimeFallbackCheck {
         let laterIDs = Set(controller.activeReminders.filter { $0.event.eventID == "runtime-later" }.map(\.id))
         try require(Set(controller.activeReminders.map(\.id)) == remainingIDs.union(laterIDs), "later_reminder_membership")
         try require(FullScreenAlertWindowController.shared.visibleWindowCount > 0, "later_window_lost")
+    }
+
+    // Send only to an offscreen probe in this process, never to the user's desktop.
+    private final class InputProbe: NSWindow {
+        var receivedPress = false
+
+        override func sendEvent(_ event: NSEvent) {
+            if event.type == .leftMouseDown { receivedPress = true }
+        }
+    }
+
+    private func requireInputIsolation() throws {
+        let probe = InputProbe(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
+                               styleMask: .borderless, backing: .buffered, defer: false)
+        guard let press = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: NSPoint(x: 5, y: 5), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: probe.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ) else { throw Failure(code: "input_probe_unavailable") }
+        NSApp.sendEvent(press)
+        try require(!probe.receivedPress, "unscripted_input_reached_window")
     }
 
     private func waitUntil(_ date: Date) async throws {

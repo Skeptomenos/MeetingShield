@@ -1,0 +1,13 @@
+{
+  "defaultLeadTime": 240,
+  "globalSnoozeDuration": 90,
+  "visibleWindowDays": 6,
+  "selectedCalendarIDs": [
+    "primary"
+  ],
+  "accountNicknames": {
+    "synthetic-account-a": " Work "
+  },
+  "googleOAuthClientID": "synthetic-legacy-client.apps.example.invalid",
+  "googleOAuthRedirectURI": "http://127.0.0.1:9004/oauth2redirect"
+}

@@ -1,6 +1,42 @@
 # Technical Constraints
 
+## Rune rewrite
+
+Orbit v6 uses three native window roles with shared application state:
+
+- **Agenda:** a transient 368 × 620 pt panel anchored to the menu bar item when its position is available. Escape or loss of focus closes it. The next meeting and simultaneous choices use flat rows. Keep secondary controls visually quiet with visible hover and keyboard focus. Choosing a day filters loaded occurrences locally. It does not extend the sync range. An empty day outside coverage says nothing about availability.
+- **Settings:** an 800 × 560 pt window with a fixed sidebar and heading above scrolling content. **Google-Konten** groups calendars by account. Keep selections keyed by account and calendar ID even when names match. **Allgemein → Links öffnen** offers **Browserprofil** for Chrome.
+- **Shield:** the host creates an overlay per display with shared reminders. A three-second hold dismisses the selected occurrence. A short press offers confirmation. The compact demo uses the same alert surface at a smaller size.
+
+Shield layout target: center the clock, meeting title and button group horizontally at 50% of the full window width. Place the transparent day agenda toward the right only when it fits without overlap or shifting the main controls. Use no divider. Cap the agenda at 340 × 640 pt. Long days scroll and open near **Jetzt**. Only rows matching active reminders switch the alert. Keep overlap navigation when the agenda is hidden or misses a reminder.
+
+Meeting countdowns omit seconds in the tray, Orbit, Agenda and Compact. The tray uses whole-hour thresholds above three hours, half-hour thresholds above two through three hours, and whole remaining minutes at two hours or less. Show **über** only between thresholds. Use **<1 Min.** for the last positive fraction of a minute and **Jetzt** at the start. Keep second-based hold and sound timing independent.
+
+The engine requests at least the full local day alongside the visibility window, lookback and minimum protection horizon. It uses consecutive local midnights so the day can span 23 or 25 hours across daylight saving transitions. The agenda uses loaded events intersecting that day from selected calendars on enabled accounts. Historical and parallel agenda-only events provide context without becoming alerts. The requested range does not guarantee complete history. Keep coverage warnings visible.
+
+**Ton** offers Glocke, Impuls and Aus. When enabled, repetition can be off, every 15 or 30 seconds, or before the start. **Mitteilungen erlauben** requests macOS notification settings only on an explicit production action outside preview. Permission remains under macOS control.
+
+Rune keeps the alert active after a failed launch or missing Chrome profile. **Bei Fehler nachfragen** defaults on and offers retry or an explicit one-time system-browser launch for the current occurrence. Turning it off suppresses the prompt while retaining the warning. Neither setting authorizes automatic fallback.
+
+The planned initial alert lead is one minute for fresh settings. Preserve saved lead times and calendar overrides. See [Rune verification](QUALITY.md#rune-verification).
+
+Keep the Swift app as the behavioral reference. The Rust executable in `src/` owns Rune surfaces and macOS integration. Keep calendar rules and scheduling in `engine/` (`shield_engine`). Pin `rune` and `rune-notify` to the same revision in `Cargo.toml`.
+
+### Google desktop clients
+
+In **Google-Konten → JSON hinzufügen**, choose a Google OAuth **Desktop app** export. Select **+ Konto** on the intended client to start sign-in. **JSON erneuern** requires the selected client’s ID. Cancellation, invalid JSON or a mismatched ID leaves existing clients intact. Expand **Client-ID eingeben** for manual setup. This field only adds a public ID. Blank input leaves saved clients unchanged.
+
+Preferences retain ordered public IDs and explicit account bindings. Imported desktop secrets stay in the individual provider’s memory for the session. **After restart, reload each JSON file whose secret is needed.** A provider rebuilt from a saved ID can use `MEETING_SHIELD_GOOGLE_CLIENT_SECRET` only if `MEETING_SHIELD_GOOGLE_CLIENT_ID` matches exactly. Environment variables alone add no client. Keep both variables out of child processes.
+
+On first load of legacy Rune settings, the saved single client ID binds its existing accounts and reserves the original Rune Keychain service, `com.skeptomenos.meetingshield.rune.keychain`. Without a saved ID, accounts stay unbound even after adding a client. Other clients use separate Keychain services derived from their public IDs. Removing the original client never transfers its service. Swift tokens remain separate. [Reconnect Swift accounts](../README.md#connect-google-calendar-in-rune) using PKCE, a loopback callback and only `calendar.events.readonly` and `calendar.calendarlist.readonly`.
+
+Each account belongs to one client. Each client has independent sign-in, cancellation, inventory recovery and calendar refresh. The coordinator combines results into one agenda and reminder schedule. A delayed or failed client can leave partial coverage while others refresh. Removing one account requires confirmation and leaves other bindings intact. Only an idle, empty client can be removed.
+
+Use [isolated demo checks](QUALITY.md#rune-verification) for development. Live access, installation and publication require separate approval.
+
 ## Architecture
+
+The following module layout describes the Swift reference.
 
 Build Meeting Shield as a native macOS app with clear boundaries:
 

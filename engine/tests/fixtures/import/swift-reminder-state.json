@@ -1,0 +1,113 @@
+[
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-standup",
+      "originalStartDate": 790160400,
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::primary"
+    },
+    "snoozedUntil": 790160550,
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790160100
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-team-sync",
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::secondary"
+    },
+    "dismissedFingerprint": {
+      "value": "3b6f1d2c9a4e5f7081b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef"
+    },
+    "snoozedUntil": null,
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790160040
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-focus",
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::secondary"
+    },
+    "mutedUntilEventEnd": true,
+    "dismissedFingerprint": null,
+    "updatedAt": 790159900
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-recurring",
+      "originalStartDate": 789555600,
+      "accountID": "synthetic-account-b",
+      "calendarID": "synthetic-account-b::team"
+    },
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790160000,
+    "acknowledgement": {
+      "fingerprint": {
+        "value": "c1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80"
+      },
+      "eventEnd": 790167600
+    }
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-null-state",
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::primary"
+    },
+    "snoozedUntil": null,
+    "dismissedFingerprint": null,
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790159800
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "legacy-dismissed",
+      "originalStartDate": 789555600
+    },
+    "dismissedFingerprint": {
+      "value": "7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90123456787d8e9f0a1b2c3d4e5"
+    },
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790110000,
+    "legacyRecoveryDeadline": 790592400,
+    "legacyMigrationBlocked": true,
+    "legacyObservedSource": {
+      "providerID": "google",
+      "eventID": "legacy-dismissed",
+      "originalStartDate": 789555600,
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::primary"
+    }
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-standup",
+      "originalStartDate": 790160400,
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::primary"
+    },
+    "snoozedUntil": 790160700,
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790159000
+  },
+  {
+    "occurrenceKey": {
+      "providerID": "google",
+      "eventID": "evt-standup",
+      "originalStartDate": 790160400,
+      "accountID": "synthetic-account-a",
+      "calendarID": "synthetic-account-a::primary"
+    },
+    "snoozedUntil": 790161000,
+    "mutedUntilEventEnd": false,
+    "updatedAt": 790160200
+  }
+]

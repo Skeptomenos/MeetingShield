@@ -1,0 +1,250 @@
+{
+  "cachedAt": 790160400,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "evt-standup",
+      "calendarID": "synthetic-account-a::primary",
+      "calendarDisplayName": "Primary",
+      "accountID": "synthetic-account-a",
+      "accountDisplayName": "Work",
+      "iCalUID": "evt-standup@example.invalid",
+      "recurringEventID": "series-standup@example.invalid",
+      "originalStartDate": 790160400,
+      "title": "Synthetic standup",
+      "startDate": 790160400,
+      "endDate": 790161300,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "organizerDomain": "example.invalid",
+      "attendeeDomains": [
+        "example.invalid"
+      ],
+      "location": "Room 4, https://meet.example.invalid/synthetic-standup",
+      "meetingRoom": "Room 4",
+      "eventDescription": null,
+      "conferenceLinks": [
+        {
+          "url": "https://meet.google.com/abc-defg-hij",
+          "kind": "googleMeet",
+          "source": "conferenceMetadata"
+        },
+        {
+          "url": "https://meet.example.invalid/synthetic-standup",
+          "kind": "generic",
+          "source": "location"
+        }
+      ],
+      "htmlLink": "https://calendar.google.com/calendar/event?eid=c3ludGhldGljLXN0YW5kdXA",
+      "updatedAt": 790107600,
+      "isFromCache": true
+    },
+    {
+      "providerID": "google",
+      "eventID": "evt-focus",
+      "calendarID": "synthetic-account-a::secondary",
+      "calendarDisplayName": "Secondary",
+      "accountID": "synthetic-account-a",
+      "accountDisplayName": "Work",
+      "iCalUID": "evt-focus@example.invalid",
+      "recurringEventID": null,
+      "originalStartDate": null,
+      "title": "Synthetic focus block",
+      "startDate": 790214400,
+      "endDate": 790300800,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "eventType": "focusTime",
+      "status": "confirmed",
+      "rsvpStatus": "unknown",
+      "busyState": "free",
+      "isAllDay": true,
+      "organizerDomain": "example.invalid",
+      "attendeeDomains": [],
+      "location": null,
+      "meetingRoom": null,
+      "eventDescription": null,
+      "conferenceLinks": [],
+      "htmlLink": "https://calendar.google.com/calendar/event?eid=Zm9jdXM",
+      "updatedAt": 790100000,
+      "isFromCache": true
+    },
+    {
+      "providerID": "google",
+      "eventID": "evt-team-sync",
+      "calendarID": "synthetic-account-b::team",
+      "calendarDisplayName": "Team",
+      "accountID": "synthetic-account-b",
+      "accountDisplayName": "Side project",
+      "iCalUID": "evt-team-sync@example.invalid",
+      "recurringEventID": null,
+      "originalStartDate": null,
+      "title": "Synthetic team sync",
+      "startDate": 790164000,
+      "endDate": 790167600,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "needsAction",
+      "busyState": "busy",
+      "isAllDay": false,
+      "organizerDomain": "example.invalid",
+      "attendeeDomains": [
+        "example.invalid",
+        "partner.example.invalid"
+      ],
+      "location": null,
+      "meetingRoom": null,
+      "eventDescription": null,
+      "conferenceLinks": [
+        {
+          "url": "https://example-invalid.zoom.us/j/9876543210",
+          "kind": "zoom",
+          "source": "conferenceMetadata"
+        }
+      ],
+      "htmlLink": "https://calendar.google.com/calendar/event?eid=dGVhbS1zeW5j",
+      "updatedAt": 790120000,
+      "isFromCache": true
+    },
+    {
+      "providerID": "google",
+      "eventID": "evt-cancelled",
+      "calendarID": "synthetic-account-a::primary",
+      "calendarDisplayName": "Primary",
+      "accountID": "synthetic-account-a",
+      "accountDisplayName": "Work",
+      "iCalUID": "evt-cancelled@example.invalid",
+      "recurringEventID": null,
+      "originalStartDate": null,
+      "title": "Synthetic cancelled review",
+      "startDate": 790178400,
+      "endDate": 790182000,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "eventType": "default",
+      "status": "cancelled",
+      "rsvpStatus": "accepted",
+      "busyState": "free",
+      "isAllDay": false,
+      "organizerDomain": "example.invalid",
+      "attendeeDomains": [
+        "example.invalid"
+      ],
+      "location": null,
+      "meetingRoom": null,
+      "eventDescription": null,
+      "conferenceLinks": [],
+      "htmlLink": "https://calendar.google.com/calendar/event?eid=Y2FuY2VsbGVk",
+      "updatedAt": 790140000,
+      "isFromCache": true
+    },
+    {
+      "providerID": "google",
+      "eventID": "evt-standup",
+      "calendarID": "synthetic-account-a::primary",
+      "calendarDisplayName": "Primary",
+      "accountID": "synthetic-account-a",
+      "accountDisplayName": "Work",
+      "iCalUID": "evt-standup@example.invalid",
+      "recurringEventID": "series-standup@example.invalid",
+      "originalStartDate": 790160400,
+      "title": "Synthetic standup",
+      "startDate": 790160400,
+      "endDate": 790161300,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "organizerDomain": "example.invalid",
+      "attendeeDomains": [
+        "example.invalid"
+      ],
+      "location": "Room 4, https://meet.example.invalid/synthetic-standup",
+      "meetingRoom": "Room 4",
+      "eventDescription": null,
+      "conferenceLinks": [
+        {
+          "url": "https://meet.google.com/abc-defg-hij",
+          "kind": "googleMeet",
+          "source": "conferenceMetadata"
+        },
+        {
+          "url": "https://meet.example.invalid/synthetic-standup",
+          "kind": "generic",
+          "source": "location"
+        }
+      ],
+      "htmlLink": "https://calendar.google.com/calendar/event?eid=c3ludGhldGljLXN0YW5kdXA",
+      "updatedAt": 790107600,
+      "isFromCache": true
+    }
+  ],
+  "accounts": {
+    "synthetic-account-a": {
+      "account": {
+        "id": "synthetic-account-a",
+        "displayName": "Work"
+      },
+      "calendars": [
+        {
+          "id": "synthetic-account-a::primary",
+          "sourceCalendarID": "primary",
+          "accountID": "synthetic-account-a",
+          "accountDisplayName": "Work",
+          "displayName": "Work",
+          "isPrimary": true,
+          "isSelected": true,
+          "colorHex": "#039BE5",
+          "accessRole": "owner"
+        },
+        {
+          "id": "synthetic-account-a::secondary",
+          "sourceCalendarID": "secondary",
+          "accountID": "synthetic-account-a",
+          "accountDisplayName": "Work",
+          "displayName": "Work",
+          "isPrimary": false,
+          "isSelected": true,
+          "colorHex": "#7986CB",
+          "accessRole": "owner"
+        }
+      ],
+      "fetchedAt": 790160340,
+      "coverage": {
+        "calendarIDs": [
+          "synthetic-account-a::primary",
+          "synthetic-account-a::secondary"
+        ],
+        "window": {
+          "start": 790070400,
+          "end": 790387200
+        }
+      }
+    },
+    "synthetic-account-b": {
+      "account": {
+        "id": "synthetic-account-b",
+        "displayName": "Side project"
+      },
+      "calendars": [
+        {
+          "id": "synthetic-account-b::team",
+          "sourceCalendarID": "team",
+          "accountID": "synthetic-account-b",
+          "accountDisplayName": "Side project",
+          "displayName": "Side project",
+          "isPrimary": true,
+          "isSelected": true,
+          "colorHex": "#33B679",
+          "accessRole": "owner"
+        }
+      ],
+      "fetchedAt": null
+    }
+  }
+}

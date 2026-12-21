@@ -1,0 +1,1766 @@
+//! Synthetic end-to-end tests for the multiclient production path (DEV-437).
+//!
+//! Every test drives the real [`Session`]: the real `State`, the real account and calendar
+//! runtimes, the real combined client runtime and the real storage code at a throwaway root.
+//! Only the outside world is replaced, by a synthetic per-client `google::Provider`, a
+//! synthetic calendar transport and a recording opener. No test constructs the production
+//! provider, opens a browser, reads a Keychain, reaches a network or touches a user file.
+//!
+//! # The contract these tests pin
+//!
+//! Each test installs one client factory before `Session::initial`.
+//!
+//! * A saved inventory of two clients with two explicitly bound accounts each is restored,
+//!   recovered per client and published as one merged inventory. Recovery for one client
+//!   neither reads nor replaces another client's rows.
+//! * `legacy` is `true` for the original unscoped store owner only
+//!   (`settings.legacy_google_client`), so the old credential namespace stays exclusive.
+//! * Each client fetches through its own runtime and transport. No client's transport is ever
+//!   asked for an account bound to another client.
+//! * One client's failed recovery, held sign-in or held transport never blocks a peer's
+//!   progress, and the failure is reported on that client's row only.
+//! * A reconnect names one client, one instance and the expected account. A wrong instance, a
+//!   removed client or a replaced client is inert: no provider call, no effect, no change.
+//! * Cancelling one client's sign-in leaves every other client's attempt in flight and adds
+//!   nothing to the cancelled client.
+//! * A confirmed account removal and a confirmed empty-client removal change exactly one
+//!   binding, are durable across a restart, and leave no account, event or cache row of the
+//!   removed client behind.
+//!
+//! # Status
+//!
+//! Red-first: this file was written from the published contract before the runtime existed.
+//! It pins observable behaviour only — the runtimes may serialize, coalesce, hold and cancel
+//! as they like, as long as what reaches [`State`], the store and the cache is what is
+//! asserted here. Nothing here reaches a live service.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use chrono::Duration as Chrono;
+use shield_engine::sync::{
+    Account as EngineAccount, Failure as SyncFailure, Request, SyncCache, Transport,
+};
+
+use crate::google::{Cancel, ClientOwners, Config, Error, Provider};
+use crate::production::{Session, accounts, sync};
+use crate::state::{Account, Action, Calendar, State};
+
+use super::{Recorder, TempRoot, poll_after, published_id, seed_fetch, services_over};
+
+/// The two synthetic desktop clients. Public ids only; no secret is involved.
+const CLIENT_A: &str = "synthetic-studio-client";
+const CLIENT_B: &str = "synthetic-club-client";
+
+/// Two accounts per client, in the shape a Google primary address takes.
+const STUDIO: &str = "studio@example.com";
+const STUDIO_TWO: &str = "studio-two@example.com";
+const CLUB: &str = "club@example.com";
+const CLUB_TWO: &str = "club-two@example.com";
+
+/// The calendar id and provider event id every account reports.
+///
+/// Two identities reporting the same calendar and event ids is the case where only the
+/// account may disambiguate an occurrence.
+const PRIMARY: &str = "primary";
+const SHARED_EVENT: &str = "shared-one";
+
+const EVERY_ACCOUNT: [&str; 4] = [STUDIO, STUDIO_TWO, CLUB, CLUB_TWO];
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The saved fixture
+// ---------------------------------------------------------------------------------------------
+
+/// The store fixture: two clients, two bound accounts each, saved through the real format.
+fn saved_state() -> State {
+    let mut state = crate::demo::state();
+    state.accounts = vec![
+        account(STUDIO, "Studio"),
+        account(STUDIO_TWO, "Studio Zwei"),
+        account(CLUB, "Verein"),
+        account(CLUB_TWO, "Verein Zwei"),
+    ];
+    state.calendars = state
+        .accounts
+        .iter()
+        .map(|account| primary_calendar(&state, &account.id))
+        .collect();
+    state.events.clear();
+    state.alert = Default::default();
+    state.fallbacks.clear();
+    state.effects.clear();
+    state.seed_google_clients_for_test(
+        &[CLIENT_A, CLIENT_B],
+        &[
+            (STUDIO, CLIENT_A),
+            (STUDIO_TWO, CLIENT_A),
+            (CLUB, CLIENT_B),
+            (CLUB_TWO, CLIENT_B),
+        ],
+    );
+    state.refresh();
+    state
+}
+
+fn account(id: &str, display_name: &str) -> Account {
+    Account {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        email: id.to_string(),
+        enabled: true,
+    }
+}
+
+fn primary_calendar(state: &State, account: &str) -> Calendar {
+    let mut calendar = state.calendars[0].clone();
+    calendar.id = PRIMARY.to_string();
+    calendar.account_id = account.to_string();
+    calendar.display_name = "Primary".to_string();
+    calendar.primary = true;
+    calendar.selected = true;
+    calendar.alert_enabled = true;
+    calendar.lead_override = None;
+    calendar
+}
+
+/// The client row for `id`, or a failure that prints the rows actually present.
+fn row(state: &State, id: &str) -> crate::state::GoogleClient {
+    state
+        .google_clients()
+        .into_iter()
+        .find(|client| client.id == id)
+        .unwrap_or_else(|| panic!("the client {id} is published: {:?}", state.google_clients()))
+}
+
+/// How many occurrences `account` currently has.
+fn occurrences(state: &State, account: &str) -> usize {
+    state
+        .events
+        .iter()
+        .filter(|event| event.account_id == account)
+        .count()
+}
+
+/// The published occurrence key of the shared synthetic meeting for `account`.
+fn shared(account: &str) -> String {
+    published_id(account, PRIMARY, SHARED_EVENT)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The synthetic client runtimes
+// ---------------------------------------------------------------------------------------------
+
+/// One scripted sign-in, released by the test when it is ready.
+struct Plan {
+    started: Sender<()>,
+    release: Option<Receiver<()>>,
+    outcome: Result<EngineAccount, Error>,
+}
+
+/// A sign-in the test started and can hold, release and observe.
+struct Attempt {
+    started: Receiver<()>,
+    release: Option<Sender<()>>,
+}
+
+impl Attempt {
+    /// Blocks until the provider is called, so releasing never races the start.
+    fn wait_started(&self) {
+        self.started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the synthetic provider was asked to connect");
+    }
+
+    /// Lets a held attempt finish. A dropped handle unblocks it with `Cancelled`.
+    fn release(&self) {
+        if let Some(release) = &self.release {
+            let _ = release.send(());
+        }
+    }
+}
+
+/// A held calendar transport: the worker announces it arrived and waits for the release.
+struct Held {
+    entered: Sender<()>,
+    release: Receiver<()>,
+}
+
+/// One client's provider, transport and scripted behaviour.
+///
+/// Cloned into the runtime the factory returns; every clone shares the inventory, the plans
+/// and the records, exactly as one client's token store outlives a session restart.
+#[derive(Clone, Default)]
+struct FakeClient {
+    id: String,
+    inventory: Arc<StdMutex<Vec<EngineAccount>>>,
+    recovery_errors: Arc<StdMutex<VecDeque<Error>>>,
+    /// While true, every inventory read fails with the queued error.
+    recovery_refused: Arc<StdMutex<bool>>,
+    /// Accounts whose refresh the transport reports as needing a fresh sign-in.
+    reconnect: Arc<StdMutex<Vec<String>>>,
+    /// Failed reads served before a transport answers again, one per events request.
+    read_failures: Arc<StdMutex<VecDeque<SyncFailure>>>,
+    /// While true, every events read fails like a lapsed authorization.
+    read_refused: Arc<StdMutex<bool>>,
+    /// While true, every successful events read answers with a new payload.
+    changing_payload: Arc<StdMutex<bool>>,
+    /// How many successful events pages this client served.
+    payload_seq: Arc<StdMutex<usize>>,
+    /// How many events pages were actually answered, refused ones excluded.
+    served: Arc<StdMutex<usize>>,
+    plans: Arc<StdMutex<VecDeque<Plan>>>,
+    connects: Arc<StdMutex<Vec<Option<String>>>>,
+    removals: Arc<StdMutex<Vec<String>>>,
+    calls: Recorder,
+    /// The session-wide read log, shared so cross-client routing is visible in one place.
+    shared: Recorder,
+    opened: Recorder,
+    hold: Arc<StdMutex<Option<Held>>>,
+}
+
+impl FakeClient {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            ..Self::default()
+        }
+    }
+
+    fn with_inventory(self, accounts: &[(&str, &str)]) -> Self {
+        *lock(&self.inventory) = accounts
+            .iter()
+            .map(|(id, display_name)| EngineAccount {
+                id: (*id).to_string(),
+                display_name: (*display_name).to_string(),
+            })
+            .collect();
+        self
+    }
+
+    /// Every inventory read fails until [`FakeClient::allow_recovery`] is called.
+    fn fail_recovery(&self, error: Error) {
+        *lock(&self.recovery_errors) = VecDeque::from([error]);
+        *lock(&self.recovery_refused) = true;
+    }
+
+    /// Lets the next inventory read answer again, like a repaired local store.
+    fn allow_recovery(&self) {
+        *lock(&self.recovery_refused) = false;
+        lock(&self.recovery_errors).clear();
+    }
+
+    /// The transport will report these accounts as needing a fresh sign-in.
+    fn require_reconnect(&self, accounts: &[&str]) {
+        *lock(&self.reconnect) = accounts.iter().map(|id| (*id).to_string()).collect();
+    }
+
+    /// Every events read fails with a lapsed authorization until [`FakeClient::allow_reads`].
+    fn refuse_reads(&self) {
+        *lock(&self.read_refused) = true;
+    }
+
+    /// Serve a new payload on every successful events read, so a second fetch is visible.
+    fn change_payload(&self) {
+        *lock(&self.changing_payload) = true;
+    }
+
+    /// Scripts one sign-in. `hold` keeps it in flight until [`Attempt::release`].
+    fn script(&self, outcome: Result<EngineAccount, Error>, hold: bool) -> Attempt {
+        let (started, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = if hold {
+            let (sender, receiver) = mpsc::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        lock(&self.plans).push_back(Plan {
+            started,
+            release: release_rx,
+            outcome,
+        });
+        Attempt {
+            started: started_rx,
+            release: release_tx,
+        }
+    }
+
+    /// Holds the next events read until the returned release is sent.
+    fn hold_transport(&self) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *lock(&self.hold) = Some(Held {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    /// The account ids this client's sign-ins asked for, `None` for a new account.
+    fn connects(&self) -> Vec<Option<String>> {
+        lock(&self.connects).clone()
+    }
+
+    /// The account ids this client's provider was asked to drop.
+    fn removals(&self) -> Vec<String> {
+        lock(&self.removals).clone()
+    }
+
+    /// Whether the local inventory was read.
+    fn asked_accounts(&self) -> bool {
+        self.calls.contains("accounts")
+    }
+
+    /// A transport for this client, bound to the accounts it owns.
+    fn transport(&self) -> ClientTransport {
+        ClientTransport {
+            client: self.id.clone(),
+            owned: Arc::clone(&self.inventory),
+            reads: self.shared.clone(),
+            hold: Arc::clone(&self.hold),
+            failures: Arc::clone(&self.read_failures),
+            read_refused: Arc::clone(&self.read_refused),
+            changing_payload: Arc::clone(&self.changing_payload),
+            payload_seq: Arc::clone(&self.payload_seq),
+            served: Arc::clone(&self.served),
+        }
+    }
+
+    /// How many events pages this client answered, refusals excluded.
+    fn served(&self) -> usize {
+        *lock(&self.served)
+    }
+}
+
+impl Provider for FakeClient {
+    fn accounts(&self) -> Result<Vec<EngineAccount>, Error> {
+        self.calls.record("accounts");
+        if *lock(&self.recovery_refused) {
+            return Err(lock(&self.recovery_errors)
+                .front()
+                .copied()
+                .unwrap_or(Error::Storage));
+        }
+        if let Some(error) = lock(&self.recovery_errors).pop_front() {
+            return Err(error);
+        }
+        Ok(lock(&self.inventory).clone())
+    }
+
+    fn connect(
+        &self,
+        expected: Option<&str>,
+        cancel: &Cancel,
+        open: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<EngineAccount, Error> {
+        self.calls
+            .record(format!("connect {}", expected.unwrap_or("<new account>")));
+        lock(&self.connects).push(expected.map(str::to_string));
+        let Some(plan) = lock(&self.plans).pop_front() else {
+            // Never panic on the worker thread: an unscripted call fails visibly.
+            self.calls.record("connect unscripted");
+            return Err(Error::Busy);
+        };
+        let _ = plan.started.send(());
+        // The real flow opens the browser first and then waits for the callback.
+        if !open("https://accounts.example.invalid/o/oauth2/auth?synthetic=1") {
+            return Err(Error::Browser);
+        }
+        if let Some(release) = plan.release {
+            // Stay in flight until released, but stop as soon as this client's attempt is
+            // cancelled. A dropped sender means the attempt is over.
+            loop {
+                match release.recv_timeout(Duration::from_millis(20)) {
+                    Ok(()) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if cancel.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return Err(Error::Cancelled),
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if plan.outcome.is_ok() {
+            // The sign-in restored the authorization: the provider now needs no reconnect
+            // and the transport may answer again. Nothing else can lift the refusal, so a
+            // successful read after this point can only follow a real sign-in.
+            *lock(&self.read_refused) = false;
+            lock(&self.reconnect).clear();
+        }
+        if let Ok(account) = &plan.outcome {
+            let mut inventory = lock(&self.inventory);
+            inventory.retain(|known| known.id != account.id);
+            inventory.push(account.clone());
+        }
+        plan.outcome
+    }
+
+    fn remove(&self, account: &str) -> Result<(), Error> {
+        self.calls.record(format!("remove {account}"));
+        lock(&self.removals).push(account.to_string());
+        lock(&self.inventory).retain(|known| known.id != account);
+        Ok(())
+    }
+
+    fn transport(&self) -> Box<dyn Transport + Send> {
+        Box::new(FakeClient::transport(self))
+    }
+
+    fn reconnect_required(&self) -> Vec<String> {
+        lock(&self.reconnect).clone()
+    }
+}
+
+/// One client's calendar transport: it answers only the accounts that client owns.
+struct ClientTransport {
+    client: String,
+    owned: Arc<StdMutex<Vec<EngineAccount>>>,
+    reads: Recorder,
+    hold: Arc<StdMutex<Option<Held>>>,
+    failures: Arc<StdMutex<VecDeque<SyncFailure>>>,
+    read_refused: Arc<StdMutex<bool>>,
+    changing_payload: Arc<StdMutex<bool>>,
+    payload_seq: Arc<StdMutex<usize>>,
+    served: Arc<StdMutex<usize>>,
+}
+
+impl Transport for ClientTransport {
+    fn get(&mut self, request: &Request) -> Result<String, SyncFailure> {
+        let account = request.account.clone();
+        let path = request.url.path().to_string();
+        self.reads
+            .record(format!("{} {account} {path}", self.client));
+        let owned = lock(&self.owned).iter().any(|known| known.id == account);
+        if !owned {
+            // A fetch for another client's account would use the wrong credentials.
+            self.reads
+                .record(format!("{} foreign {account}", self.client));
+            return Err(SyncFailure::InvalidResponse);
+        }
+        if path.ends_with("/calendarList") {
+            return Ok(catalogue());
+        }
+        if path.ends_with("/events") {
+            if *lock(&self.read_refused) {
+                self.reads
+                    .record(format!("{} {account} refused", self.client));
+                return Err(SyncFailure::Unavailable);
+            }
+            if let Some(failure) = lock(&self.failures).pop_front() {
+                self.reads
+                    .record(format!("{} {account} refused", self.client));
+                return Err(failure);
+            }
+            let held = lock(&self.hold).take();
+            if let Some(held) = held {
+                let _ = held.entered.send(());
+                if held.release.recv().is_err() {
+                    return Err(SyncFailure::Offline);
+                }
+            }
+            *lock(&self.served) += 1;
+            let changing = *lock(&self.changing_payload);
+            if !changing {
+                return Ok(events_page());
+            }
+            let mut seq = lock(&self.payload_seq);
+            *seq += 1;
+            return Ok(events_page_with(*seq));
+        }
+        Err(SyncFailure::InvalidResponse)
+    }
+}
+
+/// The catalogue every synthetic account reports: one primary, selected calendar.
+fn catalogue() -> String {
+    r#"{"items":[{"id":"primary","summary":"Primary","primary":true,"selected":true,"accessRole":"owner"}]}"#
+        .to_string()
+}
+
+/// One events page carrying the shared provider id for the asking account.
+fn events_page() -> String {
+    events_page_named(SHARED_EVENT, "Synthetic standup")
+}
+
+/// One events page whose provider id and title carry the fetch number.
+fn events_page_with(seq: usize) -> String {
+    let id = format!("fresh-{seq}");
+    let title = format!("Synthetic fresh {seq}");
+    events_page_named(&id, &title)
+}
+
+fn events_page_named(id: &str, title: &str) -> String {
+    let now = chrono::Utc::now();
+    let id = serde_json::Value::String(id.to_string());
+    let title = serde_json::Value::String(title.to_string());
+    format!(
+        r#"{{"items":[{{"id":{id},"summary":{title},
+            "start":{{"dateTime":"{}"}},"end":{{"dateTime":"{}"}},
+            "attendees":[{{"self":true,"responseStatus":"accepted"}}]}}]}}"#,
+        (now + Chrono::minutes(10)).to_rfc3339(),
+        (now + Chrono::minutes(40)).to_rfc3339(),
+    )
+}
+
+/// Every synthetic client the session may build, by public id.
+#[derive(Clone, Default)]
+struct FakeClients {
+    clients: Arc<StdMutex<BTreeMap<String, FakeClient>>>,
+    /// One line per construction: `build <id> legacy=<bool>`.
+    built: Recorder,
+    legacy: Arc<StdMutex<BTreeMap<String, bool>>>,
+    /// Every calendar read across clients, so a scoping breach is visible in one place.
+    reads: Recorder,
+    /// Build each client's calendar with its provider, so a lapsed sign-in can be reported.
+    wire_provider: Arc<StdMutex<bool>>,
+    path: Arc<StdMutex<Option<PathBuf>>>,
+}
+
+/// The factory the session carries: the one injection point these tests use.
+type Factory = Box<
+    dyn Fn(Config, bool, ClientOwners) -> Result<(accounts::Runtime, sync::Runtime), Error> + Send,
+>;
+
+impl FakeClients {
+    fn set_path(&self, path: PathBuf) {
+        *lock(&self.path) = Some(path);
+    }
+
+    /// Builds every client's calendar through its provider.
+    ///
+    /// Only a test that exercises a lapsed sign-in opts in: the provider's answer is what the
+    /// calendar runtime reports, exactly as the live adapter does. Every other test keeps the
+    /// plain injected transport.
+    fn wire_provider(&self) {
+        *lock(&self.wire_provider) = true;
+    }
+
+    fn register(&self, client: FakeClient) {
+        let mut client = client;
+        client.shared = self.reads.clone();
+        lock(&self.clients).insert(client.id.clone(), client);
+    }
+
+    /// The registered client, or a fresh one so an unknown id still behaves like a provider.
+    fn client(&self, id: &str) -> FakeClient {
+        lock(&self.clients)
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| FakeClient::new(id))
+    }
+
+    /// How many times the runtime built `id`'s runtimes.
+    fn builds(&self, id: &str) -> usize {
+        self.built
+            .events()
+            .iter()
+            .filter(|line| line.starts_with(&format!("build {id} ")))
+            .count()
+    }
+
+    /// Whether `id` was built as the exclusive original store owner.
+    fn is_legacy(&self, id: &str) -> Option<bool> {
+        lock(&self.legacy).get(id).copied()
+    }
+
+    /// How many events pages `client`'s transport served, for the "no fresh sync" checks.
+    fn event_reads(&self, client: &str) -> usize {
+        self.reads
+            .events()
+            .iter()
+            .filter(|line| line.starts_with(&format!("{client} ")) && line.contains("/events"))
+            .count()
+    }
+
+    /// Every provider call, per client, for the diagnostics of a timed-out wait.
+    fn calls(&self) -> Vec<String> {
+        lock(&self.clients)
+            .iter()
+            .flat_map(|(id, client)| {
+                client
+                    .calls
+                    .events()
+                    .into_iter()
+                    .map(move |line| format!("{id}: {line}"))
+            })
+            .collect()
+    }
+
+    fn factory(&self) -> Factory {
+        let me = self.clone();
+        Box::new(move |config: Config, legacy: bool, _owners: ClientOwners| {
+            let id = config.client_id().to_owned();
+            me.built.record(format!("build {id} legacy={legacy}"));
+            lock(&me.legacy).insert(id.clone(), legacy);
+            let path = lock(&me.path).clone().ok_or(Error::Storage)?;
+            let client = me.client(&id);
+            // The shared cache and its path, exactly as the live factory builds one runtime
+            // per client: each sees every snapshot and only its own accounts may fetch.
+            let cache = SyncCache::load(&path).unwrap_or_default();
+            let calendar = if *lock(&me.wire_provider) {
+                // The live shape: the transport comes from the client's provider and its
+                // reconnect requirement is refreshed after every fetch.
+                let provider: Arc<dyn Provider> = Arc::new(client.clone());
+                sync::Runtime::from_provider(provider, cache, path)
+            } else {
+                sync::Runtime::new(Box::new(client.transport()), cache, path)
+            };
+            let provider: Arc<dyn Provider> = Arc::new(client.clone());
+            let opened = client.opened.clone();
+            let runtimes = accounts::Runtime::new(
+                provider,
+                Arc::new(move |url: &str| {
+                    opened.record(url.to_string());
+                    true
+                }),
+            );
+            Ok((runtimes, calendar))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fixture
+// ---------------------------------------------------------------------------------------------
+
+/// One production session over synthetic clients, a throwaway store and one throwaway cache.
+struct Fixture {
+    root: TempRoot,
+    session: Session,
+    state: State,
+    fake: FakeClients,
+    /// The wake the runtimes call after queuing a result.
+    woken: Receiver<()>,
+    browser: Recorder,
+    /// Polls advance the clock by a second each; this is the offset for the next poll.
+    step: i64,
+}
+
+impl Fixture {
+    fn start(label: &str) -> Self {
+        Self::start_with(label, saved_state(), |_| {})
+    }
+
+    /// Starts over `seed`, letting `prepare` script the synthetic clients before launch.
+    fn start_with(label: &str, seed: State, prepare: impl FnOnce(&FakeClients)) -> Self {
+        let root = TempRoot::new(label);
+        let store = root.store();
+        store
+            .save(&seed)
+            .expect("the synthetic settings are written");
+        seed_fetch(&store, &seed);
+
+        let fake = FakeClients::default();
+        fake.set_path(store.cache_path());
+        fake.register(
+            FakeClient::new(CLIENT_A)
+                .with_inventory(&[(STUDIO, "Studio"), (STUDIO_TWO, "Studio Zwei")]),
+        );
+        fake.register(
+            FakeClient::new(CLIENT_B)
+                .with_inventory(&[(CLUB, "Verein"), (CLUB_TWO, "Verein Zwei")]),
+        );
+        prepare(&fake);
+
+        let browser = Recorder::default();
+        let (session, state, woken) = launch(store, &fake, browser.clone());
+        Self {
+            root,
+            session,
+            state,
+            fake,
+            woken,
+            browser,
+            step: 0,
+        }
+    }
+
+    /// Quits and relaunches over the same store, cache and synthetic providers.
+    fn restart(&mut self) {
+        let (session, state, woken) = launch(self.root.store(), &self.fake, self.browser.clone());
+        self.session = session;
+        self.state = state;
+        self.woken = woken;
+        self.step = 0;
+    }
+
+    /// One turn of the real runtime, one second later than the last.
+    fn poll(&mut self) -> bool {
+        self.step += 1;
+        poll_after(&mut self.session, &mut self.state, self.step)
+    }
+
+    /// Polls on every wake until `done` holds, and fails with the state after five seconds.
+    ///
+    /// This waits for events, not for time: every runtime calls the session's wake after it
+    /// queues a completion.
+    fn wait_for(&mut self, what: &str, mut done: impl FnMut(&State, &FakeClients) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if done(&self.state, &self.fake) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self
+                .woken
+                .recv_timeout(left.min(Duration::from_millis(250)));
+            self.poll();
+        }
+        assert!(
+            done(&self.state, &self.fake),
+            "timed out waiting for {what}; clients={:?} accounts={:?} events={} warnings={:?} calls={:?} pending={:?}",
+            self.state.google_clients(),
+            self.state.accounts,
+            self.state.events.len(),
+            self.state.warnings,
+            self.fake.calls(),
+            self.state.pending_removal,
+        );
+    }
+
+    /// Polls on every wake until the cache satisfies `done`.
+    fn wait_for_cache(&mut self, what: &str, mut done: impl FnMut(&SyncCache) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if done(&self.cache()) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self
+                .woken
+                .recv_timeout(left.min(Duration::from_millis(250)));
+            self.poll();
+        }
+        assert!(
+            done(&self.cache()),
+            "timed out waiting for the cache to show {what}",
+        );
+    }
+
+    /// Polls one simulated second at a time until `done` holds.
+    ///
+    /// [`Fixture::wait_for`] leaps the clock ahead on every turn. A test that must observe
+    /// *absent* work uses this instead, so no scheduled refresh can become due while it
+    /// watches for a fetch that must not happen.
+    fn wait_ticks(&mut self, what: &str, mut done: impl FnMut(&State, &FakeClients) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if done(&self.state, &self.fake) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let _ = self
+                .woken
+                .recv_timeout(left.min(Duration::from_millis(250)));
+            poll_after(&mut self.session, &mut self.state, 1);
+        }
+        assert!(
+            done(&self.state, &self.fake),
+            "timed out waiting for {what}; clients={:?} accounts={:?} events={} warnings={:?} health={} calls={:?} reads={:?}",
+            self.state.google_clients(),
+            self.state.accounts,
+            self.state.events.len(),
+            self.state.warnings,
+            self.state.health.schedule,
+            self.fake.calls(),
+            self.fake.reads.events(),
+        );
+    }
+
+    fn cache(&self) -> SyncCache {
+        SyncCache::load(&self.root.store().cache_path()).unwrap_or_default()
+    }
+}
+
+/// Builds a session over `store` with the synthetic factory and the recording host.
+fn launch(
+    store: crate::storage::Store,
+    fake: &FakeClients,
+    browser: Recorder,
+) -> (Session, State, Receiver<()>) {
+    let (wake, woken) = mpsc::channel();
+    let mut session = Session::with_services(services_over(store, browser));
+    session.set_sync_wake(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    session.clients.factory = Some(fake.factory());
+    let state = session.initial();
+    (session, state, woken)
+}
+
+/// Waits until both clients finished recovery and may start a sign-in.
+fn recovered(f: &mut Fixture) {
+    f.wait_for("both clients recovered", |state, fake| {
+        state.accounts.len() == 4
+            && state.google_clients().len() == 2
+            && state.google_clients().iter().all(|client| client.ready)
+            && fake.builds(CLIENT_A) >= 1
+            && fake.builds(CLIENT_B) >= 1
+            && fake.client(CLIENT_A).asked_accounts()
+            && fake.client(CLIENT_B).asked_accounts()
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saved store, recovery and one merged agenda
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn two_saved_clients_recover_two_accounts_each_into_one_agenda() {
+    let mut f = Fixture::start("clients-recover");
+    recovered(&mut f);
+
+    let clients = f.state.google_clients();
+    assert_eq!(
+        clients.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        [CLIENT_A, CLIENT_B],
+        "the saved order is kept"
+    );
+    for (account, client) in [
+        (STUDIO, CLIENT_A),
+        (STUDIO_TWO, CLIENT_A),
+        (CLUB, CLIENT_B),
+        (CLUB_TWO, CLIENT_B),
+    ] {
+        assert_eq!(
+            f.state.account_client_id(account),
+            Some(client),
+            "{account} keeps its explicit owner",
+        );
+        assert!(f.state.account(account).is_some(), "{account} is published");
+    }
+
+    // One fetch per client, each through its own transport, for its own accounts only.
+    f.wait_for("the four shared occurrences", |state, _| {
+        EVERY_ACCOUNT.iter().all(|a| occurrences(state, a) == 1)
+    });
+    for account in EVERY_ACCOUNT {
+        let event = f
+            .state
+            .event(&shared(account))
+            .unwrap_or_else(|| panic!("{account}'s occurrence is published: {:?}", f.state.events));
+        assert_eq!(event.account_id, account, "an occurrence names its account");
+    }
+    assert!(
+        !f.fake.reads.contains("foreign"),
+        "a client fetched another client's account: {:?}",
+        f.fake.reads.events()
+    );
+    for (account, client) in [(STUDIO, CLIENT_A), (CLUB, CLIENT_B)] {
+        assert!(
+            f.fake.reads.contains(&format!("{client} {account} ")),
+            "{client} fetched {account}"
+        );
+    }
+
+    // One merged cache writer: every client's fetched snapshot lives beside the others.
+    f.wait_for_cache("one merged cache with every client's fetch", |cache| {
+        EVERY_ACCOUNT.iter().all(|account| {
+            cache
+                .get(account)
+                .is_some_and(|snapshot| snapshot.events.len() == 1)
+        })
+    });
+}
+
+#[test]
+fn the_original_store_owner_is_the_only_legacy_client() {
+    let mut seed = saved_state();
+    seed.settings.legacy_google_client = Some(CLIENT_A.to_string());
+    let mut f = Fixture::start_with("clients-legacy", seed, |_| {});
+    recovered(&mut f);
+
+    assert_eq!(
+        f.fake.is_legacy(CLIENT_A),
+        Some(true),
+        "the original owner keeps its exclusive credential namespace"
+    );
+    assert_eq!(
+        f.fake.is_legacy(CLIENT_B),
+        Some(false),
+        "a later client must not open the original namespace"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client-local failure and targeted reconnect
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_failed_client_recovery_keeps_its_rows_and_its_peer_still_fetches() {
+    let mut f = Fixture::start_with("clients-failure", saved_state(), |fake| {
+        fake.client(CLIENT_B).fail_recovery(Error::Storage);
+    });
+    f.wait_for("both inventories asked", |_, fake| {
+        fake.client(CLIENT_A).asked_accounts() && fake.client(CLIENT_B).asked_accounts()
+    });
+    f.wait_for("the failure on client B's row only", |state, _| {
+        row(state, CLIENT_B).status.is_some()
+    });
+
+    assert_eq!(
+        row(&f.state, CLIENT_A).status,
+        None,
+        "a peer's failure is not reported on this client"
+    );
+    assert!(
+        !row(&f.state, CLIENT_B).ready,
+        "a client that could not read its inventory starts no sign-in"
+    );
+    assert_eq!(
+        f.state.accounts.len(),
+        4,
+        "a failed inventory read retains the last known rows: {:?}",
+        f.state.accounts
+    );
+    for (account, client) in [(STUDIO, CLIENT_A), (CLUB, CLIENT_B)] {
+        assert_eq!(f.state.account_client_id(account), Some(client));
+    }
+    // The peer is not blocked by the failure: it fetched its own meetings.
+    f.wait_for("client A's meetings", |state, _| {
+        occurrences(state, STUDIO) == 1 && occurrences(state, STUDIO_TWO) == 1
+    });
+
+    // The local store is repaired; that client's own retry recovers it.
+    f.fake.client(CLIENT_B).allow_recovery();
+    f.wait_for("client B's retry", |state, _| row(state, CLIENT_B).ready);
+    assert_eq!(
+        row(&f.state, CLIENT_B).status,
+        None,
+        "a successful retry clears that row's feedback"
+    );
+
+    // A reconnect names client B and its account. Only that client is asked.
+    let b = row(&f.state, CLIENT_B);
+    let attempt = f.fake.client(CLIENT_B).script(
+        Ok(EngineAccount {
+            id: CLUB.to_string(),
+            display_name: "Verein neu".to_string(),
+        }),
+        false,
+    );
+    f.state.dispatch(Action::ReconnectClientAccount {
+        client: CLIENT_B.to_string(),
+        instance: b.instance,
+        account: CLUB.to_string(),
+    });
+    f.poll();
+    attempt.wait_started();
+    f.wait_for("client B's renewed identity", |state, _| {
+        state
+            .account(CLUB)
+            .is_some_and(|account| account.display_name == "Verein neu")
+    });
+
+    assert_eq!(
+        f.fake.client(CLIENT_B).connects(),
+        [Some(CLUB.to_string())],
+        "client B was asked for its own account"
+    );
+    assert!(
+        f.fake.client(CLIENT_A).connects().is_empty(),
+        "the peer was never asked to sign in: {:?}",
+        f.fake.client(CLIENT_A).connects()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Concurrency: a held transport and a held sign-in
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_held_transport_in_one_client_never_blocks_its_peers_fetch() {
+    let mut entered = None;
+    let mut release = None;
+    let mut f = Fixture::start_with("clients-held-transport", saved_state(), |fake| {
+        let (arrived, let_go) = fake.client(CLIENT_B).hold_transport();
+        entered = Some(arrived);
+        release = Some(let_go);
+    });
+
+    f.wait_for("client A's meetings while client B is held", |state, _| {
+        occurrences(state, STUDIO) == 1 && occurrences(state, STUDIO_TWO) == 1
+    });
+    entered
+        .expect("the held transport was installed")
+        .recv_timeout(Duration::from_secs(5))
+        .expect("client B's transport reached the fetch and is held");
+    assert_eq!(
+        occurrences(&f.state, CLUB),
+        0,
+        "a held fetch publishes nothing, and nothing invented"
+    );
+    assert_eq!(
+        f.state.account(CLUB).map(|account| account.id.as_str()),
+        Some(CLUB),
+        "the held client keeps its last known rows"
+    );
+
+    release
+        .expect("the held transport was installed")
+        .send(())
+        .expect("the held fetch is released");
+    f.wait_for("client B's meetings after release", |state, _| {
+        occurrences(state, CLUB) == 1 && occurrences(state, CLUB_TWO) == 1
+    });
+
+    // Client B's arrival must not prune the data client A already published.
+    for account in [STUDIO, STUDIO_TWO] {
+        assert!(
+            f.state.event(&shared(account)).is_some(),
+            "{account} survives the peer's fetch"
+        );
+    }
+    f.wait_for_cache("both clients in one cache", |cache| {
+        EVERY_ACCOUNT.iter().all(|account| {
+            cache
+                .get(account)
+                .is_some_and(|snapshot| snapshot.events.len() == 1)
+        })
+    });
+}
+
+#[test]
+fn a_held_sign_in_blocks_only_its_own_client_and_cancels_alone() {
+    let mut f = Fixture::start("clients-held-sign-in");
+    recovered(&mut f);
+
+    let a = row(&f.state, CLIENT_A);
+    let b = row(&f.state, CLIENT_B);
+    let held_a = f.fake.client(CLIENT_A).script(
+        Ok(EngineAccount {
+            id: STUDIO.to_string(),
+            display_name: "Studio verbunden".to_string(),
+        }),
+        true,
+    );
+    let held_b = f.fake.client(CLIENT_B).script(
+        Ok(EngineAccount {
+            id: CLUB.to_string(),
+            display_name: "Verein verbunden".to_string(),
+        }),
+        true,
+    );
+
+    f.state.dispatch(Action::ReconnectClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+        account: STUDIO.to_string(),
+    });
+    f.state.dispatch(Action::ReconnectClientAccount {
+        client: CLIENT_B.to_string(),
+        instance: b.instance,
+        account: CLUB.to_string(),
+    });
+    let a_connecting = row(&f.state, CLIENT_A);
+    let b_connecting = row(&f.state, CLIENT_B);
+    assert!(
+        a_connecting.connecting && b_connecting.connecting,
+        "each client's own row shows its attempt"
+    );
+    let attempt = a_connecting
+        .attempt
+        .expect("a connecting row captures its attempt for cancel");
+
+    f.poll();
+    held_a.wait_started();
+    held_b.wait_started();
+
+    // Cancel only client A. Client B stays in flight throughout.
+    f.state.dispatch(Action::CancelClientConnect {
+        client: CLIENT_A.to_string(),
+        instance: a_connecting.instance,
+        attempt,
+    });
+    f.poll();
+    f.wait_for("client A's cancellation", |state, _| {
+        !row(state, CLIENT_A).connecting
+    });
+    assert!(
+        row(&f.state, CLIENT_B).connecting,
+        "cancelling one client must not cancel its peer"
+    );
+    assert_eq!(
+        f.state.account(STUDIO).map(|a| a.display_name.clone()),
+        Some("Studio".to_string()),
+        "a cancelled sign-in adds nothing"
+    );
+
+    held_b.release();
+    f.wait_for("client B's sign-in", |state, _| {
+        state
+            .account(CLUB)
+            .is_some_and(|account| account.display_name == "Verein verbunden")
+    });
+    assert_eq!(
+        f.state.account(STUDIO).map(|a| a.display_name.clone()),
+        Some("Studio".to_string()),
+        "the cancelled client's account is untouched"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stale targets are inert
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn actions_for_a_wrong_target_touch_nothing() {
+    let mut f = Fixture::start("clients-stale");
+    recovered(&mut f);
+    let a = row(&f.state, CLIENT_A);
+    let wrong = a.instance.wrapping_add(1);
+
+    f.state.dispatch(Action::ReconnectClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: wrong,
+        account: STUDIO.to_string(),
+    });
+    f.state.dispatch(Action::AddAccountForClient {
+        client: CLIENT_A.to_string(),
+        instance: wrong,
+    });
+    f.state.dispatch(Action::CancelClientConnect {
+        client: CLIENT_A.to_string(),
+        instance: wrong,
+        attempt: 7,
+    });
+    f.state.dispatch(Action::RemoveClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: wrong,
+        account: STUDIO.to_string(),
+    });
+    f.state.dispatch(Action::RemoveGoogleClient {
+        client: "synthetic-removed-client".to_string(),
+        instance: 7,
+    });
+    f.poll();
+    f.poll();
+
+    assert!(
+        f.fake.client(CLIENT_A).connects().is_empty(),
+        "a wrong instance must not start a sign-in: {:?}",
+        f.fake.client(CLIENT_A).connects()
+    );
+    assert!(
+        f.fake.client(CLIENT_A).removals().is_empty(),
+        "a wrong instance must not remove an account"
+    );
+    assert_eq!(f.state.accounts.len(), 4, "no account is added or dropped");
+    assert!(
+        f.fake.client(CLIENT_A).opened.events().is_empty(),
+        "nothing opened a browser: {:?}",
+        f.fake.client(CLIENT_A).opened.events()
+    );
+    assert!(
+        f.state.pending_removal.is_none(),
+        "a stale account removal starts no confirmation"
+    );
+    assert!(
+        f.state.pending_client_removal().is_none(),
+        "an unknown client starts no confirmation"
+    );
+    assert!(
+        !row(&f.state, CLIENT_A).connecting,
+        "a rejected action leaves the row idle"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Removal and restart
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_confirmed_account_removal_affects_one_binding_and_survives_restart() {
+    let mut f = Fixture::start("clients-remove-account");
+    recovered(&mut f);
+    let a = row(&f.state, CLIENT_A);
+
+    f.state.dispatch(Action::RemoveClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+        account: STUDIO.to_string(),
+    });
+    assert_eq!(
+        f.state.pending_removal.as_deref(),
+        Some(STUDIO),
+        "the existing account confirmation is used"
+    );
+    f.state.dispatch(Action::ConfirmRemoveAccount);
+    f.wait_for("the confirmed removal", |state, _| {
+        state.account(STUDIO).is_none()
+    });
+
+    assert_eq!(
+        f.fake.client(CLIENT_A).removals(),
+        [STUDIO.to_string()],
+        "the provider was asked first"
+    );
+    assert!(
+        f.fake.client(CLIENT_B).removals().is_empty(),
+        "the peer's provider was never asked"
+    );
+    assert!(
+        f.state
+            .calendars
+            .iter()
+            .all(|calendar| calendar.account_id != STUDIO),
+        "the removed account loses its calendars: {:?}",
+        f.state.calendars
+    );
+    assert!(
+        f.state
+            .settings
+            .google_account_clients
+            .iter()
+            .all(|(account, _)| account != STUDIO),
+        "the binding is gone: {:?}",
+        f.state.settings.google_account_clients
+    );
+    assert!(
+        f.state.account(STUDIO_TWO).is_some() && f.state.account(CLUB).is_some(),
+        "the other bindings stay"
+    );
+    f.wait_for_cache("the removed account pruned", |cache| {
+        cache.get(STUDIO).is_none()
+    });
+    assert!(
+        f.cache().get(CLUB).is_some(),
+        "removing one binding never prunes another client's cache"
+    );
+
+    f.restart();
+    f.wait_for("the relaunched inventory", |state, _| {
+        state.accounts.len() == 3
+    });
+    assert!(
+        f.state.account(STUDIO).is_none(),
+        "a restart cannot resurrect the removed account"
+    );
+    assert_eq!(f.state.account_client_id(STUDIO), None);
+    for (account, client) in [
+        (STUDIO_TWO, CLIENT_A),
+        (CLUB, CLIENT_B),
+        (CLUB_TWO, CLIENT_B),
+    ] {
+        assert_eq!(
+            f.state.account_client_id(account),
+            Some(client),
+            "{account} survives the restart"
+        );
+    }
+    assert!(
+        f.state
+            .google_clients()
+            .iter()
+            .any(|client| client.id == CLIENT_A),
+        "removing an account never removes its client"
+    );
+}
+
+#[test]
+fn removing_an_empty_client_survives_restart_without_leaking() {
+    let mut f = Fixture::start("clients-remove-client");
+    recovered(&mut f);
+    remove_studio_client(&mut f);
+    check_removed_after_restart(&mut f);
+}
+
+#[test]
+fn original_owner_keeps_its_namespace_on_readdition_and_restart() {
+    for json in [true, false] {
+        let mut seed = saved_state();
+        seed.settings.legacy_google_client = Some(CLIENT_A.into());
+        let mut f = Fixture::start_with("clients-readd-owner", seed, |_| {});
+        recovered(&mut f);
+        remove_studio_client(&mut f);
+        f.poll();
+        if json {
+            f.session
+                .desktop
+                .imports
+                .insert(CLIENT_A.into(), Config::new(CLIENT_A.into(), None));
+        } else {
+            f.state.dispatch(Action::AddGoogleClient(CLIENT_A.into()));
+        }
+        f.wait_for("re-added owner", |state, fake| {
+            fake.builds(CLIENT_A) >= 2 && row(state, CLIENT_A).ready
+        });
+        assert_eq!(f.fake.is_legacy(CLIENT_A), Some(true), "json={json}");
+        let a = row(&f.state, CLIENT_A);
+        let attempt = f.fake.client(CLIENT_A).script(
+            Ok(EngineAccount {
+                id: STUDIO.into(),
+                display_name: "Studio".into(),
+            }),
+            false,
+        );
+        f.state.dispatch(Action::AddAccountForClient {
+            client: CLIENT_A.into(),
+            instance: a.instance,
+        });
+        f.poll();
+        attempt.wait_started();
+        f.wait_for("bound account", |state, _| {
+            state.account_client_id(STUDIO) == Some(CLIENT_A)
+        });
+        f.restart();
+        f.wait_for("recovered account", |state, _| {
+            row(state, CLIENT_A).ready && state.account(STUDIO).is_some()
+        });
+        assert_eq!(f.state.account_client_id(STUDIO), Some(CLIENT_A));
+        assert_eq!(f.fake.is_legacy(CLIENT_A), Some(true));
+        assert_eq!(f.fake.is_legacy(CLIENT_B), Some(false));
+    }
+}
+
+fn remove_studio_client(f: &mut Fixture) {
+    // A client with bound accounts cannot be removed at all.
+    let a = row(&f.state, CLIENT_A);
+    f.state.dispatch(Action::RemoveGoogleClient {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+    });
+    assert!(
+        f.state.pending_client_removal().is_none(),
+        "a client with bound accounts is not offered for removal"
+    );
+
+    // Drop both accounts through the provider, one confirmation at a time.
+    for account in [STUDIO, STUDIO_TWO] {
+        f.state.dispatch(Action::RemoveClientAccount {
+            client: CLIENT_A.to_string(),
+            instance: a.instance,
+            account: account.to_string(),
+        });
+        f.state.dispatch(Action::ConfirmRemoveAccount);
+        f.wait_for("the confirmed account removal", |state, _| {
+            state.account(account).is_none()
+        });
+    }
+
+    let a = row(&f.state, CLIENT_A);
+    f.state.dispatch(Action::RemoveGoogleClient {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+    });
+    assert_eq!(
+        f.state.pending_client_removal(),
+        Some(CLIENT_A),
+        "an empty client starts its own confirmation"
+    );
+    f.state.dispatch(Action::ConfirmRemoveGoogleClient {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+    });
+    f.wait_for("the confirmed client removal", |state, _| {
+        !state
+            .google_clients()
+            .iter()
+            .any(|client| client.id == CLIENT_A)
+    });
+
+    assert_eq!(
+        f.state
+            .google_clients()
+            .iter()
+            .map(|client| client.id.as_str())
+            .collect::<Vec<_>>(),
+        [CLIENT_B],
+        "the peer client stays"
+    );
+    assert_eq!(
+        f.state.settings.google_client_ids,
+        [CLIENT_B.to_string()],
+        "the saved list holds only the remaining client"
+    );
+}
+
+fn check_removed_after_restart(f: &mut Fixture) {
+    // Nothing of the removed client survives a few more turns.
+    f.wait_for("the peer's meeting", |state, _| {
+        state.event(&shared(CLUB)).is_some()
+    });
+    for _ in 0..3 {
+        f.poll();
+    }
+    assert!(
+        f.state
+            .events
+            .iter()
+            .all(|event| event.account_id != STUDIO && event.account_id != STUDIO_TWO),
+        "the removed client's meetings are gone: {:?}",
+        f.state.events
+    );
+    assert!(
+        f.state.event(&shared(CLUB)).is_some(),
+        "the peer's meeting stays"
+    );
+    f.wait_for_cache("the removed client's snapshots pruned", |cache| {
+        cache.get(STUDIO).is_none() && cache.get(STUDIO_TWO).is_none()
+    });
+    assert!(
+        f.cache().get(CLUB).is_some(),
+        "the peer's snapshot stays in the merged cache"
+    );
+
+    f.restart();
+    f.wait_for("the relaunched inventory", |state, _| {
+        state.accounts.len() == 2
+    });
+    assert!(
+        f.state.google_clients().iter().all(|c| c.id != CLIENT_A),
+        "a restart cannot resurrect the removed client: {:?}",
+        f.state.google_clients()
+    );
+    assert_eq!(f.state.account_client_id(CLUB), Some(CLIENT_B));
+    assert_eq!(f.state.account_client_id(CLUB_TWO), Some(CLIENT_B));
+    assert!(f.state.account(STUDIO).is_none());
+    assert!(f.state.account(STUDIO_TWO).is_none());
+    assert!(
+        f.state
+            .events
+            .iter()
+            .all(|event| event.account_id != STUDIO && event.account_id != STUDIO_TWO),
+        "no removed occurrence is restored from the store or cache"
+    );
+    assert!(
+        !f.state
+            .settings
+            .google_account_clients
+            .iter()
+            .any(|(account, client)| account == STUDIO
+                || account == STUDIO_TWO
+                || client == CLIENT_A),
+        "no stale binding survives: {:?}",
+        f.state.settings.google_account_clients
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A peer's completion keeps a paused account paused
+//
+// The merged inventory is rebuilt from each client's own confirmed rows. Those rows were read
+// while the account was enabled, so a publish that copies them wholesale would write
+// `enabled: true` over a pause the person set afterwards. Pausing is the person's decision;
+// only their own switch may change it.
+// ---------------------------------------------------------------------------------------------
+
+/// A third account the peer signs in to, never bound to the fixture.
+const NEW_CLUB: &str = "club-three@example.com";
+
+#[test]
+fn a_peer_sign_in_keeps_a_paused_account_paused() {
+    let mut f = Fixture::start("clients-pause-sign-in");
+    recovered(&mut f);
+
+    f.state.dispatch(Action::SetAccountEnabled {
+        account: STUDIO.to_string(),
+        enabled: false,
+    });
+    f.poll();
+    assert!(
+        !f.state
+            .account(STUDIO)
+            .expect("the paused account stays")
+            .enabled,
+        "the fixture pauses one account first"
+    );
+
+    // The other client signs in to a new account. Its completion republishes the merged
+    // inventory, which must not carry the stale `enabled` flag back into the paused row.
+    let b = row(&f.state, CLIENT_B);
+    let attempt = f.fake.client(CLIENT_B).script(
+        Ok(EngineAccount {
+            id: NEW_CLUB.to_string(),
+            display_name: "Verein Drei".to_string(),
+        }),
+        false,
+    );
+    f.state.dispatch(Action::AddAccountForClient {
+        client: CLIENT_B.to_string(),
+        instance: b.instance,
+    });
+    f.poll();
+    attempt.wait_started();
+    f.wait_for("the peer's new account", |state, _| {
+        state.account(NEW_CLUB).is_some()
+    });
+
+    assert!(
+        !f.state
+            .account(STUDIO)
+            .expect("the paused account stays")
+            .enabled,
+        "a peer's sign-in keeps the pause the person set: {:?}",
+        f.state.accounts
+    );
+}
+
+#[test]
+fn a_peer_account_removal_keeps_a_paused_account_paused() {
+    let mut f = Fixture::start("clients-pause-remove");
+    recovered(&mut f);
+
+    f.state.dispatch(Action::SetAccountEnabled {
+        account: STUDIO.to_string(),
+        enabled: false,
+    });
+    f.poll();
+    assert!(
+        !f.state
+            .account(STUDIO)
+            .expect("the paused account stays")
+            .enabled,
+        "the fixture pauses one account first"
+    );
+
+    // The other client drops one of its accounts. Its completion republishes the merged
+    // inventory; the paused row must keep the pause.
+    let b = row(&f.state, CLIENT_B);
+    f.state.dispatch(Action::RemoveClientAccount {
+        client: CLIENT_B.to_string(),
+        instance: b.instance,
+        account: CLUB_TWO.to_string(),
+    });
+    f.state.dispatch(Action::ConfirmRemoveAccount);
+    f.wait_for("the peer's removal answer", |_, fake| {
+        fake.client(CLIENT_B).removals() == [CLUB_TWO.to_string()]
+    });
+    f.poll();
+    f.poll();
+
+    assert!(
+        !f.state
+            .account(STUDIO)
+            .expect("the paused account stays")
+            .enabled,
+        "a peer's removal keeps the pause the person set: {:?}",
+        f.state.accounts
+    );
+}
+// ---------------------------------------------------------------------------------------------
+// A successful identical reconnect fetches again
+//
+// The first refresh is refused at the transport: the authorization lapsed, so the app holds no
+// meetings for that client and says a sign-in is needed. The person signs in again and the
+// provider returns the same account id and display name — a success. That success restores the
+// authorization and only that success does, so a read answered afterwards can only follow a
+// real sign-in. The session must fetch fresh data for the client, clear the lapsed notice, and
+// leave the peer's own reads untouched. The payload changes on every successful read, so
+// carried-over data cannot be mistaken for a fresh fetch.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn an_identical_reconnect_fetches_fresh_meetings() {
+    let mut f = Fixture::start_with("clients-reconnect-fetch", saved_state(), |fake| {
+        fake.wire_provider();
+        // The provider knows the account must sign in again, and every read is refused
+        // until that sign-in lands.
+        fake.client(CLIENT_A)
+            .require_reconnect(&[STUDIO, STUDIO_TWO]);
+        fake.client(CLIENT_A).refuse_reads();
+        fake.client(CLIENT_A).change_payload();
+    });
+
+    f.wait_ticks("client A's lapsed authorization", |state, fake| {
+        fake.reads.contains("refused")
+            && state.health.schedule.contains("Reconnect Google Calendar")
+    });
+    assert_eq!(
+        occurrences(&f.state, STUDIO),
+        0,
+        "a refused fetch publishes no meeting"
+    );
+    assert_eq!(occurrences(&f.state, STUDIO_TWO), 0);
+    assert_eq!(
+        occurrences(&f.state, CLUB),
+        1,
+        "the peer fetched normally through its own transport"
+    );
+    assert_eq!(
+        f.fake.client(CLIENT_A).served(),
+        0,
+        "no events page of client A's was ever answered"
+    );
+
+    // Nothing of client A's is in flight: the refused reads answered and the runtime had
+    // turns to settle, so any read after the sign-in is caused by the sign-in.
+    for _ in 0..3 {
+        poll_after(&mut f.session, &mut f.state, 1);
+    }
+    let peer_before = f.fake.event_reads(CLIENT_B);
+
+    // The person signs in again. Same account id, same display name, and a working transport.
+    let a = row(&f.state, CLIENT_A);
+    let attempt = f.fake.client(CLIENT_A).script(
+        Ok(EngineAccount {
+            id: STUDIO.to_string(),
+            display_name: "Studio".to_string(),
+        }),
+        false,
+    );
+    f.state.dispatch(Action::ReconnectClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+        account: STUDIO.to_string(),
+    });
+    f.poll();
+    attempt.wait_started();
+    f.wait_ticks("the reconnect to settle", |state, _| {
+        !row(state, CLIENT_A).connecting
+    });
+
+    // The peer's own work is untouched by the sign-in: same number of event reads.
+    assert_eq!(
+        f.fake.event_reads(CLIENT_B),
+        peer_before,
+        "an identical reconnect of one client must not touch the peer's reads: {:?}",
+        f.fake.reads.events()
+    );
+
+    // The successful sign-in fetches fresh data: the first answered events page arrives only
+    // after it, because the transport refuses until the provider reports the sign-in.
+    f.wait_ticks(
+        "client A's fetch after the successful sign-in",
+        |_, fake| fake.client(CLIENT_A).served() > 0,
+    );
+    f.wait_ticks("client A's freshly fetched meetings", |state, _| {
+        occurrences(state, STUDIO) == 1 && occurrences(state, STUDIO_TWO) == 1
+    });
+    for event in f
+        .state
+        .events
+        .iter()
+        .filter(|event| event.account_id == STUDIO || event.account_id == STUDIO_TWO)
+    {
+        assert!(
+            event.title.starts_with("Synthetic fresh"),
+            "the meetings come from the new fetch, not a carried-over copy: {:?}",
+            event.title
+        );
+    }
+    assert!(
+        !f.state
+            .health
+            .schedule
+            .contains("Reconnect Google Calendar"),
+        "a successful sign-in clears the lapsed notice: {}",
+        f.state.health.schedule
+    );
+    assert_eq!(
+        occurrences(&f.state, CLUB),
+        1,
+        "the peer keeps its own meeting"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A same-ID reimport keeps the client's meetings
+//
+// A new desktop JSON for an existing public id replaces only that client's session
+// configuration. The client is the same person's same client, so its meetings must stay: in
+// memory on the turn the replacement read fails, in the cache file right then, and after a
+// restart through that same failed store. Those cached meetings are the only protection left
+// when the new store cannot be read; losing them would leave the person unprotected for a
+// reason that changed no calendar. The failure is armed before the file arrives, so the
+// replacement's very first inventory read is guaranteed to be refused.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_same_id_reimport_keeps_meetings_through_a_failed_inventory() {
+    let mut f = Fixture::start("clients-reimport-retain");
+    recovered(&mut f);
+    f.wait_ticks("both clients' meetings", |state, _| {
+        EVERY_ACCOUNT
+            .iter()
+            .all(|account| occurrences(state, account) == 1)
+    });
+    assert!(
+        f.cache().get(STUDIO).is_some(),
+        "the fixture starts with client A's snapshot cached"
+    );
+
+    // The replacement's first inventory read is refused: arm that before the file arrives,
+    // so no read can succeed by racing the injection.
+    f.fake.client(CLIENT_A).fail_recovery(Error::Reconnect);
+    f.session.desktop.imports.insert(
+        CLIENT_A.to_string(),
+        Config::new(CLIENT_A.to_string(), Some("synthetic-marker".to_string())),
+    );
+    f.poll();
+    f.wait_ticks("the replacement to rebuild client A", |_, fake| {
+        fake.builds(CLIENT_A) >= 2
+    });
+    // The failed read itself must be what the replacement reports, on its own row.
+    f.wait_ticks(
+        "client A's replacement inventory read to fail",
+        |state, _| row(state, CLIENT_A).status.is_some() && !row(state, CLIENT_A).ready,
+    );
+
+    // Retained immediately: on the turn that failed read landed, not one poll later.
+    assert!(
+        f.state.event(&shared(STUDIO)).is_some(),
+        "a same-ID reimport retains the client's meetings in memory: {:?}",
+        f.state.events
+    );
+    assert!(
+        f.cache().get(STUDIO).is_some(),
+        "and keeps the client's snapshot in the cache file"
+    );
+    assert!(
+        f.state.event(&shared(CLUB)).is_some(),
+        "the peer keeps its meetings"
+    );
+
+    // A few further turns change nothing.
+    for _ in 0..3 {
+        poll_after(&mut f.session, &mut f.state, 1);
+    }
+    assert!(f.state.event(&shared(STUDIO)).is_some());
+    assert!(f.cache().get(STUDIO).is_some());
+
+    // A restart reads the same refused store: the failed read must be reported again, and the
+    // retained meetings must still protect. The peer's own cache is not evidence for A's.
+    f.restart();
+    f.wait_ticks("the restarted inventory read to fail", |state, _| {
+        row(state, CLIENT_A).status.is_some() && !row(state, CLIENT_A).ready
+    });
+    assert!(
+        f.state.event(&shared(STUDIO)).is_some(),
+        "a restart through a failed inventory keeps client A's meetings: {:?}",
+        f.state.events
+    );
+    assert!(
+        f.cache().get(STUDIO).is_some(),
+        "the cache still holds client A's snapshot after the restart"
+    );
+    assert!(
+        f.state.event(&shared(CLUB)).is_some(),
+        "the peer's meetings survive the restart too"
+    );
+    assert_eq!(
+        f.state.account_client_id(STUDIO),
+        Some(CLIENT_A),
+        "the explicit binding survives: {} is still client A's",
+        STUDIO
+    );
+}

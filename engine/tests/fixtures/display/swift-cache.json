@@ -1,0 +1,122 @@
+{
+  "cachedAt": 821692800,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "synthetic-standup",
+      "calendarID": "a@example.com::primary",
+      "calendarDisplayName": "Work",
+      "accountID": "a@example.com",
+      "accountDisplayName": "A Example",
+      "title": "Synthetic synthetic-standup",
+      "startDate": 821696400,
+      "endDate": 821698200,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [
+        "example.com"
+      ],
+      "conferenceLinks": [
+        {
+          "url": "https://meet.google.com/synthetic-standup",
+          "kind": "googleMeet",
+          "source": "conferenceMetadata"
+        }
+      ],
+      "isFromCache": true,
+      "iCalUID": "synthetic-standup@example.com",
+      "recurringEventID": "synthetic-standup-series",
+      "originalStartDate": 821696400,
+      "timeZoneIdentifier": "Europe/Berlin",
+      "organizerDomain": "example.com",
+      "location": "Synthetic office",
+      "meetingRoom": "Synthetic room",
+      "eventDescription": "Synthetic description",
+      "htmlLink": "https://calendar.example.com/synthetic-standup",
+      "updatedAt": 821691800
+    },
+    {
+      "providerID": "google",
+      "eventID": "synthetic-review",
+      "calendarID": "b@example.com::team",
+      "calendarDisplayName": "  Team calendar  ",
+      "accountID": "b@example.com",
+      "accountDisplayName": "B Example",
+      "title": "Synthetic synthetic-review",
+      "startDate": 821700000,
+      "endDate": 821701800,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "tentative",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [
+        "example.com"
+      ],
+      "conferenceLinks": [],
+      "isFromCache": true
+    }
+  ],
+  "accounts": {
+    "a@example.com": {
+      "account": {
+        "id": "a@example.com",
+        "displayName": "A Example"
+      },
+      "calendars": [
+        {
+          "id": "a@example.com::primary",
+          "accountID": "a@example.com",
+          "displayName": "Work",
+          "isPrimary": true,
+          "isSelected": true,
+          "sourceCalendarID": "primary",
+          "accountDisplayName": "A Example",
+          "colorHex": "#1a73e8",
+          "accessRole": "owner"
+        },
+        {
+          "id": "a@example.com::shared",
+          "accountID": "a@example.com",
+          "displayName": "Shared read-only",
+          "isPrimary": false,
+          "isSelected": true,
+          "sourceCalendarID": "shared",
+          "colorHex": "#e8710a",
+          "accessRole": "freeBusyReader"
+        }
+      ],
+      "fetchedAt": 821689200,
+      "coverage": {
+        "calendarIDs": [
+          "a@example.com::shared",
+          "a@example.com::primary"
+        ],
+        "window": {
+          "start": 821685600,
+          "end": 821781600
+        }
+      }
+    },
+    "b@example.com": {
+      "account": {
+        "id": "b@example.com",
+        "displayName": "B Example"
+      },
+      "calendars": [
+        {
+          "id": "b@example.com::team",
+          "accountID": "b@example.com",
+          "displayName": "Team calendar",
+          "isPrimary": false,
+          "isSelected": false,
+          "accountDisplayName": "B Example",
+          "accessRole": "none"
+        }
+      ]
+    }
+  }
+}

@@ -36,6 +36,46 @@ If any answer is no, say exactly what was not verified and why.
 | Cache/recovery | Tests or controlled manual run for stale/offline/auth-expired behavior. |
 | Security/privacy | Inspect logs/storage paths for tokens, event titles, descriptions, attendees, and links. |
 
+## Rune verification
+
+From the app directory, run `script/validate.sh` for the combined Rust and Swift gate. For focused tests, use `cargo test --manifest-path engine/Cargo.toml` and `cargo test --locked`. Repeat the combined gate after runtime changes.
+
+The combined gate includes the surface checker regression tests and headless window checks. For focused verification, build with `cargo build --locked` first. The demo scripts use synthetic state and temporary homes. Keep `--demo` explicit for manual previews. A plain launch can read real state and contact Google.
+
+- `script/rune_smoke.sh` captures a headless demo snapshot and tree.
+- `script/rune_window_check.sh` runs eight headless Rune cases, including multi-client settings. Use `script/rune_window_check.sh --surface alert-timeline` for the 1,440 × 900 pt timeline, `--surface alert-stress` for the 900 × 720 pt overlap case and `--surface compact` for the 470 × 304 pt alert. The earlier visible Swift test covers only the reference app. Inspect Rune snapshots and trees separately. Native Rune interaction still requires its own check.
+- For a manual Rune check, run `target/debug/meeting-shield --demo --fullscreen-alert`. It shows one full-screen alert on the primary display using a synthetic noon scenario. Press **Escape** to quit. This check is separate from the Swift reference test.
+- `script/rune_native_window_check.sh` opens a real demo fallback window on macOS and checks its size and natural exit.
+- `script/rune_app.sh` assembles a local bundle. Use `script/rune_app.sh --verify-only` to recheck it without rebuilding.
+- `bash script/test_rune_app.sh` checks synthetic signed and unsigned bundles for unexpected OAuth files, invalid icon headers and invalid signature records.
+
+For Orbit v6, check these behaviors with synthetic fixtures:
+
+- At 1,440 × 900 pt, check that the clock, title and button group each center at x = 720. Resize across the point where the right agenda fits. Verify no overlap or horizontal shift, scrolling near **Jetzt** and access to every reminder with the agenda hidden.
+- Test tray labels just below, at and above 2, 2½, 3 and 4 hours. Inspect rendered Orbit, Agenda and Compact countdowns for stray seconds. Check **<1 Min.** before start and **Jetzt** at start.
+- Verify that only active reminders can change selection. Include ongoing and overlapping agenda-only meetings, incomplete history and midnight crossings. Run the engine’s `sidebar_fetch_spans_elapsed_and_remaining_hours_on_dst_days` regression for both 23- and 25-hour days.
+- Check flat agenda rows and quiet secondary controls in idle, hover and keyboard focus states. Test hidden titles in the right agenda.
+- Use a fake clock and sound runner for Glocke, Impuls, silence and every repeat option. Check that disabling sound stops repeats. Simulate browser failure with prompting on and off, retry, system-browser choice and a changed meeting. Reject stale actions.
+- Verify the notification shortcut requires an explicit press, stays inert in demo and preview, and reports an opening failure. Record actual sound playback, browser launch and macOS permission behavior separately if approved.
+- Select dates inside and outside the visibility window. Verify the day list changes without widening the sync request or changing reminder eligibility. Include simultaneous events from identically named calendars on different accounts. Toggle one calendar and verify the other survives reload unchanged.
+- With a fake launcher, verify a missing Chrome profile opens nothing on retry, keeps the alert due and requires an explicit system-browser choice. Confirm a one-time choice preserves the saved profile. Exercise JSON import, cancellation and rejection with isolated storage.
+- Test short-press confirmation, interrupted holds and the three-second threshold. Verify that dismissing one occurrence leaves overlapping reminders active.
+- For the planned one-minute default, test a fresh store separately from a saved two-minute preference and a calendar override. Check the scheduled alert time after reload.
+
+The native fallback check covers only the strip. Headless checks cannot establish menu bar anchoring, focus dismissal, settings window behavior or overlay placement across displays.
+
+### Multiple Google desktop clients
+
+Use synthetic providers, temporary stores and fake Keychain services for [client isolation](TECH.md#google-desktop-clients). The following regression cases are defined in source. Record execution results separately.
+
+- `src/storage.rs` and `src/google/` cover legacy ownership, unbound accounts and separate token stores. Check restart with and without a saved client ID. Inspect synthetic persistence for leaked desktop secrets, JSON and paths.
+- `src/production/tests/clients.rs` exercises two clients with two accounts each, one agenda, isolated cancellation, wrong targets and removal across restart. `src/production/sync/tests.rs` covers held and failed refreshes and preservation of other clients’ cached meetings.
+- Verify identical calendar names and shared IDs remain independently selectable. Trigger simultaneous alerts across clients and dismiss only one. Exercise same-ID reimport, wrong-client JSON, duplicate manual submission and cancellation with late callbacks.
+
+Live checks remain open: with separate approval, connect accounts under distinct clients, relaunch, reload required JSON files, confirm Keychain recovery and verify combined reminders while one client needs reconnection.
+
+Follow the [Rune isolation constraints](TECH.md#rune-rewrite). Only with separate approval, verify [production setup](../README.md#connect-google-calendar-in-rune), browser consent, Keychain persistence across relaunch, calendar refresh and recovery after network loss. Check notification delivery and multi-display behavior on macOS separately. Record outcomes without credentials, calendar data or meeting links. Leave unexercised paths open.
+
 ## Reality Checks
 
 - Do not write "should work" unless you also state what remains unverified.

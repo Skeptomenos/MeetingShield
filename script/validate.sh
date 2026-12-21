@@ -17,6 +17,27 @@ fail() {
   exit 1
 }
 
+stage "Rust format and lint regression tests"
+if ! command -v cargo >/dev/null 2>&1; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
+cargo fmt --manifest-path "$ROOT_DIR/engine/Cargo.toml" --check || fail "engine formatting"
+cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --check || fail "app formatting"
+bash "$ROOT_DIR/script/test_rust_quality.sh" || fail "Rust lint regression tests"
+
+stage "Rust engine"
+# The standalone library ignores Cargo.lock. Resolve it once before locked linting.
+cargo test --manifest-path "$ROOT_DIR/engine/Cargo.toml" || fail "engine tests"
+bash "$ROOT_DIR/script/rust_quality.sh" "$ROOT_DIR/engine/Cargo.toml" || fail "engine lint"
+
+stage "Rune app"
+bash "$ROOT_DIR/script/rust_quality.sh" "$ROOT_DIR/Cargo.toml" || fail "app lint"
+cargo test --locked --manifest-path "$ROOT_DIR/Cargo.toml" || fail "app tests"
+
+stage "Rune headless demo surfaces"
+python3 -B "$ROOT_DIR/script/test_check_rune_surface.py" || fail "Rune surface regression tests"
+bash "$ROOT_DIR/script/rune_window_check.sh" || fail "Rune demo surface checks"
+
 stage "build"
 swift build --package-path "$ROOT_DIR" || fail "swift build failed"
 
@@ -55,4 +76,4 @@ if grep -rn "$HOME_PATH_PATTERN" "$ROOT_DIR/Sources" "$ROOT_DIR/script" --includ
 fi
 
 echo ""
-echo "GATE PASSED: build, test, smoke, runtime fallback, drift all green."
+echo "GATE PASSED: Rust format, lint, tests and demo surfaces; Swift build, test, smoke, runtime fallback and drift."

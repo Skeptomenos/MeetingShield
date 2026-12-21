@@ -1,0 +1,48 @@
+{
+  "cachedAt": 821692800,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "synthetic-sparse",
+      "calendarID": "c@example.com::sparse",
+      "calendarDisplayName": "",
+      "accountID": "c@example.com",
+      "accountDisplayName": "C Example",
+      "title": "Synthetic synthetic-sparse",
+      "startDate": 821696400,
+      "endDate": 821698200,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [],
+      "conferenceLinks": [],
+      "isFromCache": true
+    }
+  ],
+  "accounts": {
+    "c@example.com": {
+      "account": {
+        "id": "other@example.com",
+        "displayName": "C Example"
+      },
+      "calendars": [
+        {
+          "id": "c@example.com::sparse",
+          "accountID": "c@example.com",
+          "displayName": "Sparse calendar",
+          "isPrimary": false,
+          "isSelected": true
+        }
+      ],
+      "coverage": {
+        "calendarIDs": [],
+        "window": {
+          "start": 821685600,
+          "end": 821781600
+        }
+      }
+    }
+  }
+}

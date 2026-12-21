@@ -1,0 +1,141 @@
+{
+  "defaultBrowserSelection": {
+    "browser": "chrome",
+    "profileID": "Profile 2"
+  },
+  "defaultLeadTime": 180,
+  "globalSnoozeDuration": 300,
+  "visibilityWindow": {
+    "kind": "nextDays",
+    "hours": 4,
+    "days": 3
+  },
+  "showEventTitlesInMenuBar": false,
+  "soundEnabled": true,
+  "urgentRepeatSoundEnabled": false,
+  "presentationModeDefault": false,
+  "launchAtLoginEnabled": true,
+  "wakeGraceEnabled": true,
+  "selectedCalendarIDs": [
+    "synthetic-account-a::primary",
+    "synthetic-account-a::secondary"
+  ],
+  "hasExplicitCalendarSelection": true,
+  "providerDefaultCalendarIDs": [
+    "synthetic-account-a::primary",
+    "synthetic-account-a::secondary",
+    "synthetic-account-b::team"
+  ],
+  "disabledGoogleAccountIDs": [
+    "synthetic-account-b"
+  ],
+  "accountNicknames": {
+    "synthetic-account-a": "Work",
+    "synthetic-account-b": "  "
+  },
+  "calendarAliases": {
+    "synthetic-account-a::primary": "Main calendar"
+  },
+  "calendarSettings": {
+    "synthetic-account-a::primary": {
+      "calendarID": "synthetic-account-a::primary",
+      "isAlertEnabled": true,
+      "browserSelection": {
+        "browser": "arc",
+        "profileID": "Personal"
+      },
+      "leadTimeOverride": 300,
+      "includedEventTypes": [
+        "default",
+        "focusTime"
+      ],
+      "includedRSVPStatuses": [
+        "accepted",
+        "needsAction",
+        "unknown"
+      ],
+      "includedBusyStates": [
+        "busy"
+      ],
+      "includeAllDayEvents": false,
+      "rules": []
+    },
+    "synthetic-account-a::secondary": {
+      "calendarID": "synthetic-account-a::secondary",
+      "isAlertEnabled": false,
+      "browserSelection": null,
+      "leadTimeOverride": null,
+      "includedEventTypes": [
+        "default"
+      ],
+      "includedRSVPStatuses": [
+        "accepted",
+        "tentative",
+        "needsAction",
+        "unknown"
+      ],
+      "includedBusyStates": [
+        "busy",
+        "free"
+      ],
+      "includeAllDayEvents": true,
+      "rules": [
+        {
+          "id": "6F1B7E42-3C9A-4D58-9E10-7A2B4C6D8E01",
+          "name": "Suppress the weekly sync",
+          "isEnabled": true,
+          "conditions": [
+            {
+              "type": "textContains",
+              "field": "title",
+              "text": "Weekly sync"
+            }
+          ],
+          "outcome": {
+            "shouldAlert": false,
+            "leadTimeOverride": null,
+            "browserOverride": null
+          }
+        },
+        {
+          "id": "6F1B7E42-3C9A-4D58-9E10-7A2B4C6D8E02",
+          "name": "Shorten the lead for the team calendar",
+          "isEnabled": false,
+          "conditions": [
+            {
+              "type": "calendar",
+              "id": "synthetic-account-a::secondary"
+            }
+          ],
+          "outcome": {
+            "shouldAlert": true,
+            "leadTimeOverride": 60,
+            "browserOverride": {
+              "browser": "safari",
+              "profileID": null
+            }
+          }
+        }
+      ]
+    }
+  },
+  "rules": [
+    {
+      "id": "0C4D9A11-5E2F-4A6B-8C7D-1F3E5A7B9C0D",
+      "name": "Never alert on focus time",
+      "isEnabled": true,
+      "conditions": [
+        {
+          "type": "eventType",
+          "eventType": "focusTime"
+        }
+      ],
+      "outcome": {
+        "shouldAlert": false,
+        "leadTimeOverride": null,
+        "browserOverride": null
+      }
+    }
+  ],
+  "googleOAuthClientID": "synthetic-client.apps.example.invalid"
+}

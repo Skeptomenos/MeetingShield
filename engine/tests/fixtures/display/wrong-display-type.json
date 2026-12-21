@@ -1,0 +1,26 @@
+{
+  "cachedAt": 821692800,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "synthetic-conflict",
+      "calendarID": "a@example.com::primary",
+      "calendarDisplayName": 7,
+      "accountID": "a@example.com",
+      "accountDisplayName": "A Example",
+      "title": "Synthetic synthetic-conflict",
+      "startDate": 821696400,
+      "endDate": 821698200,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [
+        "example.com"
+      ],
+      "conferenceLinks": [],
+      "isFromCache": true
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+[
+  {
+    "dismissedFingerprint" : {
+      "value" : "7881997113ae14ba149a6ec82b3ab5d98569c62505206865f9a1b429d4862f39"
+    },
+    "mutedUntilEventEnd" : false,
+    "occurrenceKey" : {
+      "accountID" : "synthetic-account-a",
+      "calendarID" : "synthetic-account-a::primary",
+      "eventID" : "evt-standup",
+      "originalStartDate" : 790160400.125,
+      "providerID" : "google"
+    },
+    "updatedAt" : 790160400
+  },
+  {
+    "acknowledgement" : {
+      "eventEnd" : 790161300,
+      "fingerprint" : {
+        "value" : "7881997113ae14ba149a6ec82b3ab5d98569c62505206865f9a1b429d4862f39"
+      }
+    },
+    "mutedUntilEventEnd" : false,
+    "occurrenceKey" : {
+      "accountID" : "synthetic-account-a",
+      "calendarID" : "synthetic-account-a::primary",
+      "eventID" : "evt-standup",
+      "originalStartDate" : 790160400.25,
+      "providerID" : "google"
+    },
+    "updatedAt" : 790160400
+  }
+]

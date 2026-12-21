@@ -1,0 +1,16 @@
+[
+  {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Early design reviews",
+    "isEnabled": true,
+    "conditions": [{"type":"textContains","field":"title","text":"design"}],
+    "outcome": {"shouldAlert":true,"leadTimeOverride":300}
+  },
+  {
+    "id": "00000000-0000-4000-8000-000000000002",
+    "name": "Suppress remaining reviews",
+    "isEnabled": true,
+    "conditions": [{"type":"textContains","field":"title","text":"review"}],
+    "outcome": {"shouldAlert":false}
+  }
+]

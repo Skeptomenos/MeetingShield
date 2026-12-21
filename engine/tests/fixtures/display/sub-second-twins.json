@@ -1,0 +1,49 @@
+{
+  "cachedAt": 821692800,
+  "events": [
+    {
+      "providerID": "google",
+      "eventID": "synthetic-twin",
+      "calendarID": "a@example.com::primary",
+      "calendarDisplayName": "Work",
+      "accountID": "a@example.com",
+      "accountDisplayName": "A Example",
+      "title": "Synthetic synthetic-twin",
+      "startDate": 821696400,
+      "endDate": 821698200,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [
+        "example.com"
+      ],
+      "conferenceLinks": [],
+      "isFromCache": true,
+      "originalStartDate": 821696400
+    },
+    {
+      "providerID": "google",
+      "eventID": "synthetic-twin",
+      "calendarID": "a@example.com::primary",
+      "calendarDisplayName": "Work (moved)",
+      "accountID": "a@example.com",
+      "accountDisplayName": "A Example",
+      "title": "Synthetic synthetic-twin",
+      "startDate": 821696400,
+      "endDate": 821698200,
+      "eventType": "default",
+      "status": "confirmed",
+      "rsvpStatus": "accepted",
+      "busyState": "busy",
+      "isAllDay": false,
+      "attendeeDomains": [
+        "example.com"
+      ],
+      "conferenceLinks": [],
+      "isFromCache": true,
+      "originalStartDate": 821696400.25
+    }
+  ]
+}
