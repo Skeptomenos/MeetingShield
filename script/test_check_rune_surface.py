@@ -14,7 +14,7 @@ def element(path, x, role="button", label="Extra"):
 class SurfaceTests(unittest.TestCase):
     def setUp(self):
         self.nodes = [
-            element("agenda-heading", 0, "text", "Heute, 16. Juni"),
+            element("agenda-heading", 0, "text", "Heute"),
             element("next-title", 40, "text", "Designrunde"),
             element("next-join", 80, label="Beitreten"),
             element("month-today", 120, label="Heute"),
@@ -22,17 +22,23 @@ class SurfaceTests(unittest.TestCase):
             element("month-toggle", 200, label="Monatskalender"),
             element("month-previous", 240, label="Voriger Monat"),
             element("month-next", 280, label="Nächster Monat"),
-            element("agenda-refresh", 320, label="Aktualisieren"),
-            element("agenda-countdown", 40, "text", "In 1 Min."),
-            element("next-source", 40, "text", "studio@example.com · Team"),
+            element("agenda-refresh", 40, label="Aktualisieren"),
+            element("next-detail", 40, "text", "12:02–12:17 · in 2 Min."),
+            element("presentation-mode", 80, "checkbox", "Präsentationsmodus"),
+            element("new-event", 120, label="Neuer Termin"),
+            element("health-toggle", 200, label="Schutzdetails"),
+            element("next-info", 0, label="Details zu Designrunde"),
         ]
+        for i in [4, 8, 10, 11, 12]:
+            self.nodes[i]["rect"][1] = 440
+        self.nodes[9]["rect"][1] = 25
 
     def check(self):
-        verify("agenda", dict(viewport=[368, 620], scale=1, elements=self.nodes), [368, 620])
+        verify("agenda", dict(viewport=[340, 480], scale=1, elements=self.nodes), [340, 480])
 
     def test_agenda_rejects_an_undersized_window(self):
-        with self.assertRaisesRegex(ValueError, "368"):
-            verify("agenda", dict(viewport=[368, 470], scale=1, elements=self.nodes), [368, 470])
+        with self.assertRaisesRegex(ValueError, "340"):
+            verify("agenda", dict(viewport=[340, 470], scale=1, elements=self.nodes), [340, 470])
 
     def test_coincident_buttons(self):
         self.nodes[4]["rect"] = self.nodes[3]["rect"]
@@ -58,9 +64,49 @@ class SurfaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "next-join.*inline"):
             self.check()
 
-    def test_wrong_team_source(self):
-        self.nodes[-1]["text"] = "privat@example.com · Team"
-        with self.assertRaisesRegex(ValueError, "next-source"):
+    def test_no_passive_metadata(self):
+        for value in ["privat@example.com · Team", "Google Meet", "Projekte", "Zoom"]:
+            self.nodes.append(element("next-source", 0, "text", value))
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                self.check()
+            self.nodes.pop()
+
+    def test_no_duplicate_countdown(self):
+        self.nodes.append(element("agenda-countdown", 0, "text", "In 2 Min."))
+        with self.assertRaisesRegex(ValueError, "timing"):
+            self.check()
+
+    def test_timing_must_include_a_german_countdown(self):
+        self.nodes[9]["text"] = "12:02–12:17 · in 2 minutes"
+        with self.assertRaisesRegex(ValueError, "timing"):
+            self.check()
+
+    def test_footer_is_icon_only(self):
+        self.nodes.append(element("open-settings/label", 0, "text", "Einstellungen"))
+        with self.assertRaisesRegex(ValueError, "icon"):
+            self.check()
+
+    def test_stale_data_needs_a_month_warning(self):
+        with self.assertRaisesRegex(ValueError, "warning"):
+            verify("agenda-stale", dict(viewport=[340, 480], scale=1, elements=self.nodes), [340, 480])
+
+    def test_warning_is_unique_and_beside_the_month_only_when_stale(self):
+        warning = element("agenda/month-navigation/status-warning", 244, label="Status und Hinweise")
+        warning["text"] = None
+        warning["rect"] = [244, 50, 24, 24]
+        self.nodes[5]["rect"][1] = 52
+        self.nodes.append(warning)
+        tree = dict(viewport=[340, 480], scale=1, elements=self.nodes)
+        verify("agenda-stale", tree, [340, 480])
+        with self.assertRaisesRegex(ValueError, "warning"):
+            self.check()
+        warning["rect"][1] = 100
+        with self.assertRaisesRegex(ValueError, "beside"):
+            verify("agenda-stale", tree, [340, 480])
+
+    def test_no_verbose_staleness_message(self):
+        self.nodes.append(element("agenda-partial", 20, "text", "Termine möglicherweise unvollständig"))
+        with self.assertRaisesRegex(ValueError, "warning"):
             self.check()
 
     def test_today_heading_is_localized(self):

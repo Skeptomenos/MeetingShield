@@ -1571,7 +1571,10 @@ fn a_peer_account_removal_keeps_a_paused_account_paused() {
 
 #[test]
 fn an_identical_reconnect_fetches_fresh_meetings() {
+    // Force A's authorization failure to arrive before B publishes its meetings.
+    let mut peer = None;
     let mut f = Fixture::start_with("clients-reconnect-fetch", saved_state(), |fake| {
+        peer = Some(fake.client(CLIENT_B).hold_transport());
         fake.wire_provider();
         // The provider knows the account must sign in again, and every read is refused
         // until that sign-in lands.
@@ -1591,6 +1594,12 @@ fn an_identical_reconnect_fetches_fresh_meetings() {
         "a refused fetch publishes no meeting"
     );
     assert_eq!(occurrences(&f.state, STUDIO_TWO), 0);
+    let (entered, release) = peer.unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    release.send(()).unwrap();
+    f.wait_ticks("client B's initial meetings", |state, _| {
+        occurrences(state, CLUB) == 1 && occurrences(state, CLUB_TWO) == 1
+    });
     assert_eq!(
         occurrences(&f.state, CLUB),
         1,

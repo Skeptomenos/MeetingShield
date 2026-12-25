@@ -175,7 +175,7 @@ fn request_alert_close(state: &mut State, tx: &mut Tx) -> rune::CloseResponse {
     rune::CloseResponse::Defer
 }
 
-fn alert_spec(index: usize, compact: bool) -> SharedWindowSpec<State> {
+pub(super) fn alert_spec(index: usize, compact: bool) -> SharedWindowSpec<State> {
     SharedWindowSpec::new(
         format!("{ALERT_KEY}-{index}"),
         super::window_title(Surface::Alert),
@@ -251,8 +251,13 @@ pub fn present_strip() {
     let Some(display) = strip_display(&displays) else {
         return;
     };
+    let window = app.open_shared_window(strip_spec(display));
+    STRIP.with(|slot| *slot.borrow_mut() = Some(window));
+}
+
+pub(super) fn strip_spec(display: &Display) -> SharedWindowSpec<State> {
     let (position, size) = strip_rect(display);
-    let mut spec = SharedWindowSpec::new(
+    let spec = SharedWindowSpec::new(
         STRIP_KEY,
         super::window_title(Surface::Fallback),
         fallback::SIZE,
@@ -266,14 +271,15 @@ pub fn present_strip() {
             rune::CloseResponse::Close
         }
     });
-    // Top-centre over this display, above the alert windows, and interactive.
-    spec.options = WindowOptions::overlay(display)
-        .click_through(false)
-        .position(position)
-        .physical_size(size)
-        .macos(|mac| mac.level(fallback::LEVEL_ABOVE_ALERTS));
-    let window = app.open_shared_window(spec);
-    STRIP.with(|slot| *slot.borrow_mut() = Some(window));
+    // The shared host reads macos_window directly. The setter transfers the
+    // level there so focus changes cannot reorder two always-on-top windows.
+    spec.options(
+        WindowOptions::overlay(display)
+            .click_through(false)
+            .position(position)
+            .physical_size(size)
+            .macos(|mac| mac.level(fallback::LEVEL_ABOVE_ALERTS)),
+    )
 }
 
 /// Closes the join strip.
@@ -320,6 +326,12 @@ mod tests {
             scale: 2.0,
             primary,
         }
+    }
+
+    #[test]
+    fn shared_strip_installs_the_native_level_above_alerts() {
+        let spec = strip_spec(&display(Some(1), true));
+        assert_eq!(spec.macos_window.level, Some(fallback::LEVEL_ABOVE_ALERTS));
     }
 
     #[test]

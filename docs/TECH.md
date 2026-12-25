@@ -4,7 +4,7 @@
 
 Orbit v6 uses three native window roles with shared application state:
 
-- **Agenda:** a transient 368 × 620 pt panel anchored to the menu bar item when its position is available. Escape or loss of focus closes it. The next meeting and simultaneous choices use flat rows. Keep secondary controls visually quiet with visible hover and keyboard focus. Choosing a day filters loaded occurrences locally. It does not extend the sync range. An empty day outside coverage says nothing about availability.
+- **Agenda:** target a transient 340 × 480 pt German panel anchored to the menu bar item when available. Escape or loss of focus closes it. Choosing a day filters loaded occurrences locally. It does not extend the sync range. An empty day outside coverage says nothing about availability.
 - **Settings:** an 800 × 560 pt window with a fixed sidebar and heading above scrolling content. **Google-Konten** groups calendars by account. Keep selections keyed by account and calendar ID even when names match. **Allgemein → Links öffnen** offers **Browserprofil** for Chrome.
 - **Shield:** the host creates an overlay per display with shared reminders. A three-second hold dismisses the selected occurrence. A short press offers confirmation. The compact demo uses the same alert surface at a smaller size.
 
@@ -21,6 +21,12 @@ Rune keeps the alert active after a failed launch or missing Chrome profile. **B
 The planned initial alert lead is one minute for fresh settings. Preserve saved lead times and calendar overrides. See [Rune verification](QUALITY.md#rune-verification).
 
 Keep the Swift app as the behavioral reference. The Rust executable in `src/` owns Rune surfaces and macOS integration. Keep calendar rules and scheduling in `engine/` (`shield_engine`). Pin `rune` and `rune-notify` to the same revision in `Cargo.toml`.
+
+Target launch behavior: `script/build_and_run.sh` builds and launches Rune by default. Native runtime checks also default to Rune. Require an explicit selection for the legacy Swift path. Settings preview must render the same Shield as a real alert with synthetic data, without opening meeting links or changing live reminders.
+
+### Compact agenda target
+
+Show the next meeting’s title, time, countdown and **Beitreten** action together. Use a colored calendar dot with source details on demand. Place **Heute** in the date navigation. When attention is needed, show one orange warning beside the month. Opening it reveals status and remedies. Give each toolbar icon a German hover label.
 
 ### Google desktop clients
 

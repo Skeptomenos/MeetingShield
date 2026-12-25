@@ -1,97 +1,54 @@
 #!/usr/bin/env bash
+# Run only the packaged Rune demo. Each invocation owns its bundle, home and child.
 set -euo pipefail
-
-MODE="run"
-DEMO_MODE=""
-
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+mode=run
+surface=agenda
+scene=agenda-normal
 usage() {
-  echo "usage: $0 [run|--debug|debug|--lldb|lldb|--crash-debug|crash-debug|--logs|logs|--telemetry|telemetry|--verify|verify] [--demo quiet|single|overlap|linkless|fallback]" >&2
+  echo "usage: $0 [run|--verify|--debug|--lldb|--crash-debug|--logs|--telemetry] [--demo agenda|agenda-stale|alert|overlap|fallback|compact|settings|settings-multiclient]" >&2
 }
-
-while [[ $# -gt 0 ]]; do
+while (($#)); do
   case "$1" in
-    run|--debug|debug|--lldb|lldb|--crash-debug|crash-debug|--logs|logs|--telemetry|telemetry|--verify|verify)
-      MODE="$1"
-      shift
-      ;;
+    run|--verify|verify|--debug|debug|--lldb|lldb|--crash-debug|crash-debug|--logs|logs|--telemetry|telemetry)
+      mode="${1#--}" ;;
     --demo)
-      DEMO_MODE="${2:-overlap}"
-      if [[ $# -gt 1 ]]; then
-        shift 2
-      else
-        shift
-      fi
-      ;;
-    *)
-      usage
-      exit 2
-      ;;
+      scene="${2:-overlap}"
+      if (($# > 1)); then shift; fi
+      case "$scene" in
+        agenda|agenda-normal) surface=agenda; scene=agenda-normal ;;
+        agenda-stale) surface=agenda ;;
+        alert|overlap) surface=alert; scene=alert ;;
+        compact) surface=alert ;;
+        fallback) surface=fallback ;;
+        settings|settings-multiclient) surface=settings ;;
+        *) usage; exit 2 ;;
+      esac ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
   esac
+  shift
 done
 
-APP_NAME="MeetingShield"
-BUNDLE_ID="com.skeptomenos.meetingshield"
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BUNDLE="$ROOT_DIR/dist/$APP_NAME.app"
-APP_BINARY="$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-
-pkill -x "$APP_NAME" >/dev/null 2>&1 || true
-
-"$ROOT_DIR/script/assemble_app.sh"
-
-open_app() {
-  if [[ -n "$DEMO_MODE" ]]; then
-    /usr/bin/open -n "$APP_BUNDLE" --args --demo-calendar "$DEMO_MODE"
-  else
-    /usr/bin/open -n "$APP_BUNDLE"
-  fi
-}
-
-run_binary_direct() {
-  if [[ -n "$DEMO_MODE" ]]; then
-    "$APP_BINARY" --demo-calendar "$DEMO_MODE"
-  else
-    "$APP_BINARY"
-  fi
-}
-
-run_lldb() {
-  if [[ -n "$DEMO_MODE" ]]; then
-    lldb -- "$APP_BINARY" --demo-calendar "$DEMO_MODE"
-  else
-    lldb -- "$APP_BINARY"
-  fi
-}
-
-case "$MODE" in
-  run)
-    open_app
-    ;;
-  --debug|debug|--lldb|lldb)
-    run_lldb
-    ;;
-  --crash-debug|crash-debug)
-    export NSZombieEnabled=YES
-    export MallocScribble=1
-    export MallocStackLogging=1
-    run_binary_direct
-    ;;
-  --logs|logs)
-    open_app
-    /usr/bin/log stream --info --style compact --predicate "process == \"$APP_NAME\""
-    ;;
-  --telemetry|telemetry)
-    open_app
-    /usr/bin/log stream --info --style compact --predicate "subsystem == \"$BUNDLE_ID\""
-    ;;
-  --verify|verify)
-    open_app
-    sleep 1
-    pgrep -x "$APP_NAME" >/dev/null
-    ;;
-  *)
-    usage
-    exit 2
-    ;;
+mkdir -p "$root/.build"
+work="$(mktemp -d "$root/.build/rune-dev.XXXXXX")"
+"$root/script/rune_app.sh" --out "$work"
+binary="$work/Meeting Shield.app/Contents/MacOS/MeetingShield"
+mkdir "$work/home" "$work/tmp"
+export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp"
+args=(--demo --surface "$surface" --scene "$scene")
+case "$mode" in
+  verify)
+    exec "$root/script/rune_native_window_check.sh" --binary "$binary" --proof "$work/proof" ;;
+  debug|lldb)
+    exec lldb -- "$binary" "${args[@]}" ;;
+  crash-debug)
+    export NSZombieEnabled=YES MallocScribble=1 MallocStackLogging=1 ;;
+  logs|telemetry)
+    "$binary" "${args[@]}" &
+    child=$!
+    trap 'kill "$child" 2>/dev/null || true' EXIT
+    /usr/bin/log stream --info --style compact --process "$child"
+    exit 0 ;;
 esac
+exec "$binary" "${args[@]}"

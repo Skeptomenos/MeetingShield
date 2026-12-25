@@ -184,11 +184,15 @@ pub fn shows_compact(state: &State) -> bool {
 
 /// The full-screen alert.
 pub fn fullscreen(state: &State) -> El {
+    fullscreen_at(state, rune::memo::window_size().unwrap_or((1100., 800.)))
+}
+
+fn fullscreen_at(state: &State, (width, height): (f32, f32)) -> El {
     let t = ui::theme(state);
 
     // A preview may never hide a meeting that needs attention.
     if state.preview.is_alert() && state.alert.is_empty() {
-        return preview(&Preview::sample(state));
+        return preview(state, (width, height), "preview-close");
     }
 
     // The confirmation replaces the alert's content, as the Swift sheet blocks its parent.
@@ -225,7 +229,6 @@ pub fn fullscreen(state: &State) -> El {
     // The key covers the whole column, so a selection that remounts the alert remounts every
     // control: a press that was aimed at one meeting cannot land on another meeting's button.
     let overlap = state.alert.count() > 1;
-    let (width, height) = rune::memo::window_size().unwrap_or((1100., 800.));
     // Reserve equal space on both sides of the clock. On smaller displays
     // move the agenda outward first, then narrow it to keep the controls clear.
     let desktop = width >= 1100.;
@@ -1165,183 +1168,74 @@ fn fallback_strip(state: &State, index: usize, strip: &crate::state::FallbackAle
 }
 
 // ---------------------------------------------------------------------------------------------
-// Typed preview isolation
+// Preview isolation
 // ---------------------------------------------------------------------------------------------
 
-/// A sample alert that can never touch reminder state or launch a meeting.
-///
-/// The type holds no [`State`], so its controls cannot dispatch: the isolation is structural,
-/// not a flag the render function must remember to check. The dial is built once, from the live
-/// appearance and clock, and is made inert here: a sample dial can neither switch meetings nor
-/// join one.
-#[derive(Clone)]
-pub struct Preview {
-    tok: ui::Tok,
-    /// The dial, already built: it needs [`State`] for its palette and clock, and the sample keeps
-    /// no such handle.
-    dial: El,
-}
-
-impl Preview {
-    /// The synthetic sample a preview shows. The live state is read once for its appearance and
-    /// clock, and is not retained: the preview keeps no handle to anything it could change.
-    pub fn sample(state: &State) -> Self {
-        let start = state.now + chrono::Duration::minutes(2);
-        let end = start + chrono::Duration::minutes(30);
-        Self {
-            tok: ui::theme(state),
-            dial: ui::orbit_times(state, start, end, ORBIT_DIAMETER, "preview-countdown"),
+/// Lay out the production Shield at desktop size before scaling it into the sheet.
+pub(crate) fn preview(state: &State, (width, height): (f32, f32), close_key: &'static str) -> El {
+    let t = ui::theme(state);
+    let desktop = (1440., 900.);
+    let body_height = (height - 48.).max(1.);
+    let scale = (width / desktop.0).min(body_height / desktop.1);
+    // Inert excludes input. Detach lifecycle handlers too: the mounting
+    // runtime belongs to the real Settings window, not the sample.
+    fn detach(node: &mut El) {
+        node.handlers = Default::default();
+        for child in &mut node.children {
+            detach(child);
         }
     }
-}
-
-/// The preview surface: the real alert layout with inert, disabled controls.
-pub fn preview(p: &Preview) -> El {
-    let t = p.tok;
-
+    let shield = rune::memo::memo(
+        "preview-shield",
+        (state.dark, width.to_bits(), height.to_bits()),
+        || {
+            let mut sample = crate::demo::timeline();
+            sample.dark = state.dark;
+            let mut shield = fullscreen_at(&sample, desktop);
+            detach(&mut shield);
+            shield
+                .size(desktop.0, desktop.1)
+                .absolute(
+                    (width - desktop.0 * scale) / 2.,
+                    (body_height - desktop.1 * scale) / 2.,
+                )
+                .origin(0., 0.)
+                .scale(scale)
+                .inert()
+        },
+    );
     col()
-        .w_full()
-        .h_full()
+        .size(width, height)
         .fill(t.bg)
-        .scroll(ScrollSpec::default())
         .child(
-            // A minimum, not a fixed height, so a preview that outgrows the window scrolls
-            // instead of clipping its own controls at both edges.
-            el().w_full()
-                .min_h_frac(1.0)
+            row()
+                .key("preview-actions")
+                .w_full()
+                .h(48.)
+                .px(16.)
                 .items_center()
-                .justify_center()
+                .justify_between()
                 .child(
-                    col()
-                        .w_full()
-                        .items_center()
-                        .gap(0.0)
-                        .py(32.0)
-                        .px(24.0)
-                        .max_w(ALERT_CONTENT_WIDTH)
-                        .child(
-                            row()
-                                .items_center()
-                                .px(9.0)
-                                .py(4.0)
-                                .radius(6.0)
-                                .fill(t.track)
-                                .child(
-                                    text("Vorschau · Aktionen deaktiviert")
-                                        .font(type_::LABEL)
-                                        .color(t.text2)
-                                        .key("preview-banner"),
-                                ),
-                        )
-                        .child(p.dial.clone().inert().pt(14.0).pb(14.0))
-                        .child(
-                            text("Designrunde")
-                                .role("heading")
-                                .font(TextStyle::new(38.0, 600.0))
-                                .color(t.text)
-                                .w_full()
-                                .align(Align::Center)
-                                .pb(8.0),
-                        )
-                        .child(
-                            text("Google Meet")
-                                .w_full()
-                                .font(type_::BODY)
-                                .color(t.text2)
-                                .align(Align::Center),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(5.0)
-                                .h(36.0)
-                                .pt(8.0)
-                                .child(icon(&PIN, 13.0).color(t.text2))
-                                .child(
-                                    text("Raum 4 · Dritter Stock")
-                                        .font(type_::BODY)
-                                        .color(t.text2),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .justify_center()
-                                .items_center()
-                                .gap(12.0)
-                                .pt(26.0)
-                                .child(inert_action(
-                                    &t,
-                                    "preview-join",
-                                    "Beitreten",
-                                    ACTION_WIDTH,
-                                    true,
-                                ))
-                                .child(inert_action(
-                                    &t,
-                                    "preview-snooze",
-                                    "Snooze",
-                                    ACTION_WIDTH,
-                                    false,
-                                )),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .justify_center()
-                                .gap(18.0)
-                                .pt(18.0)
-                                .child(inert_action(
-                                    &t,
-                                    "preview-dismiss",
-                                    "Erinnerung stoppen · 3 s halten",
-                                    ROW_WIDTH,
-                                    false,
-                                )),
-                        )
-                        .child(
-                            ActionButton {
-                                tok: t,
-                                key: "preview-close",
-                                caption: "Vorschau schließen",
-                                kind: ButtonKind::Neutral,
-                                width: 150.0,
-                                height: 30.0,
-                                font: 12.0,
-                                action: Action::ClosePreview,
-                            }
-                            .build()
-                            .pt(8.0),
-                        ),
+                    text("Vorschau · Aktionen deaktiviert")
+                        .key("preview-banner")
+                        .font(type_::BODY)
+                        .color(t.text),
+                )
+                .child(
+                    ui::button(
+                        &t,
+                        close_key,
+                        "Fertig",
+                        ButtonKind::Primary,
+                        Action::ClosePreview,
+                    )
+                    .default_button(),
                 ),
         )
-}
-
-/// A control that looks like the real action and does nothing: no handler, and disabled for
-/// pointer, keyboard and assistive technology.
-fn inert_action(t: &ui::Tok, key: &str, caption: &str, width: f32, primary: bool) -> El {
-    el().key(key.to_string())
-        .role("button")
-        .label(caption.to_string())
-        .a11y_value("In der Vorschau deaktiviert")
-        .disabled(true)
-        .focusable(false)
-        .size(width, 48.0)
-        .center()
-        .radius(12.0)
-        .fill(if primary { t.accent } else { t.panel })
-        .border(
-            1.0,
-            if primary {
-                Color::TRANSPARENT
-            } else {
-                t.border
-            },
-        )
-        .opacity(0.5)
         .child(
-            text(caption.to_string())
-                .font(TextStyle::new(16.0, 500.0))
-                .color(if primary { t.on_accent } else { t.text }),
+            el().key("preview-body")
+                .size(width, body_height)
+                .child(shield),
         )
 }
 
@@ -2378,7 +2272,12 @@ mod tests {
 
         let before_events = rt.state.events.clone();
         let before_fallbacks = rt.state.fallbacks.len();
-        for key in ["preview-join", "preview-snooze", "preview-dismiss"] {
+        for key in [
+            "alert-join",
+            "alert-snooze",
+            "alert-dismiss-hold",
+            "day-parallel-1",
+        ] {
             let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
@@ -2621,18 +2520,16 @@ mod tests {
         assert_eq!(rt.state.last_action(), Some(&Action::SnoozeAll));
     }
 
-    /// A preview is the same layout and obeys the same rule at a window smaller than its content.
     #[test]
-    fn a_preview_taller_than_its_window_scrolls_its_own_controls_into_reach() {
+    fn a_short_preview_keeps_its_exit_in_reach() {
         let mut state = alert_state();
         state.preview = crate::state::Preview::Alert;
         state.alert = Default::default();
-        let view = |s: &State, _cx: &mut Cx<State>| crate::alerts::preview(&Preview::sample(s));
-        let mut rt = Runtime::new(state, view, (900.0, 480.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new(state, ui::app_view, (900.0, 480.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(
-            rect(&rt, "preview-close")[1] >= 480.0,
-            "the fixture overflows"
+            rect(&rt, "preview-close")[1] < 48.0,
+            "exit stays in the header"
         );
         click(&mut rt, "preview-close");
         assert_eq!(rt.state.last_action(), Some(&Action::ClosePreview));

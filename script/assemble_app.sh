@@ -5,17 +5,23 @@
 # Flags:
 #   --skip-local-credentials   Ignore env vars and .local/ credential files so the
 #                              assembled bundle is deterministic (used by validate.sh).
+#   --validation-dir PATH     Use a fresh .build/swift-validation.XXXXXX directory and ad-hoc signing.
 set -euo pipefail
 
 SKIP_LOCAL_CREDENTIALS=0
+VALIDATION_DIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --validation-dir)
+      VALIDATION_DIR="${2:?missing validation directory}"
+      shift 2
+      ;;
     --skip-local-credentials)
       SKIP_LOCAL_CREDENTIALS=1
       shift
       ;;
     *)
-      echo "usage: $0 [--skip-local-credentials]" >&2
+      echo "usage: $0 [--skip-local-credentials [--validation-dir PATH]]" >&2
       exit 2
       ;;
   esac
@@ -27,6 +33,13 @@ MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
+if [[ -n "$VALIDATION_DIR" ]]; then
+  [[ "$SKIP_LOCAL_CREDENTIALS" == 1 && -d "$VALIDATION_DIR" && ! -L "$VALIDATION_DIR" &&
+     "$(dirname "$VALIDATION_DIR")" == "$ROOT_DIR/.build" &&
+     "$(basename "$VALIDATION_DIR")" == swift-validation.?????? &&
+     -z "$(ls -A "$VALIDATION_DIR")" ]] || { echo "invalid validation directory" >&2; exit 2; }
+  DIST_DIR="$VALIDATION_DIR"
+fi
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
 APP_MACOS="$APP_CONTENTS/MacOS"
@@ -116,7 +129,9 @@ ${GOOGLE_CLIENT_SECRET_PLIST_ENTRY}
 PLIST
 
 identity="-"
-if [[ -n "$CODESIGN_IDENTITY" ]]; then
+if [[ -n "$VALIDATION_DIR" ]]; then
+  identity="-"
+elif [[ -n "$CODESIGN_IDENTITY" ]]; then
   identity="$CODESIGN_IDENTITY"
 elif security find-certificate -c "MeetingShield Dev" >/dev/null 2>&1; then
   # Stable self-signed identity: keeps the code signature constant across
@@ -124,7 +139,7 @@ elif security find-certificate -c "MeetingShield Dev" >/dev/null 2>&1; then
   # survive reinstalls. See README "Code signing".
   identity="MeetingShield Dev"
 fi
-if [[ "$identity" == "-" ]]; then
+if [[ "$identity" == "-" && -z "$VALIDATION_DIR" ]]; then
   echo "WARNING: ad-hoc signing — each build gets a new identity; Keychain access" >&2
   echo "         and notification permission reset on reinstall. Create a" >&2
   echo "         'MeetingShield Dev' self-signed code-signing certificate (README)." >&2

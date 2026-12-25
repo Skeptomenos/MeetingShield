@@ -22,7 +22,7 @@ cd "$ROOT"
 
 SURFACE=""
 KEEP=0
-SURFACES=(agenda alert alert-stress alert-timeline compact fallback settings settings-multiclient)
+SURFACES=(agenda agenda-stale alert alert-stress alert-timeline compact fallback settings settings-multiclient)
 
 usage() {
   sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -117,7 +117,12 @@ render() {
 }
 
 for surface in "${SURFACES[@]}"; do
-  if [[ "$surface" == settings-multiclient ]]; then
+  if [[ "$surface" == agenda || "$surface" == agenda-stale ]]; then
+    expected="$(expected_size AGENDA)"
+    scene="$surface"
+    if [[ "$surface" == agenda ]]; then scene=agenda-normal; fi
+    args=(--surface agenda --scene "$scene")
+  elif [[ "$surface" == settings-multiclient ]]; then
     expected="$(expected_size SETTINGS)"
     args=(--surface settings --scene settings-multiclient)
   elif [[ "$surface" == compact || "$surface" == alert-stress || "$surface" == alert-timeline ]]; then

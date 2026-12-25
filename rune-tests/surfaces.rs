@@ -498,6 +498,110 @@ fn compact_selects_the_join_target_without_dismissing_an_overlap() {
 }
 
 #[test]
+fn compact_agenda_hides_sources_until_interaction() {
+    let mut rt = Runtime::new(
+        demo::normal_agenda(),
+        ui::app_view,
+        Surface::Agenda.size(),
+        Env::new(true, 2.),
+    );
+    rt.frame(0.);
+    assert_eq!(rt.viewport(), (340., 480.));
+    assert_eq!(hero_title(&rt), "Designrunde");
+    let due = rt.state.derived.due.clone();
+    assert_eq!(due.len(), 2);
+    assert!(rt.state.events.iter().all(|e| !e.from_cache));
+    assert_eq!(rt.state.agenda_coverage(), AgendaCoverage::Complete);
+    assert!(rt.find("status-warning").is_none());
+    for node in rt.elements() {
+        if let Some(text) = node.text {
+            for detail in ["@", "Google Meet", "Zoom", "Team", "Projekte", "Familie"] {
+                assert!(!text.contains(detail), "unexpected agenda detail: {text}");
+            }
+        }
+    }
+    rt.click("next-info");
+    rt.frame(0.);
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("next-source")
+            && e.text
+                .as_deref()
+                .is_some_and(|s| s.contains("studio@example.com · Team"))
+    }));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|s| s.contains("Google Meet")))
+    );
+    rt.click("next-info");
+    rt.frame(0.);
+    assert!(rt.find("next-source").is_none());
+    assert_eq!(rt.state.derived.due, due);
+    assert!(rt.state.effects.is_empty());
+}
+
+#[test]
+fn compact_agenda_stale_data_keeps_both_reminders_and_hides_warning_copy() {
+    let mut rt = Runtime::new(
+        demo::stale_agenda(),
+        ui::app_view,
+        Surface::Agenda.size(),
+        Env::new(false, 2.),
+    );
+    rt.frame(0.);
+    assert_eq!(rt.state.agenda_coverage(), AgendaCoverage::Partial);
+    assert!(rt.state.events.iter().all(|e| e.from_cache));
+    assert_eq!(rt.state.alert.count(), 2);
+    assert_eq!(hero_title(&rt), "Designrunde");
+    assert!(rt.find("next-join").is_some());
+    assert!(rt.find("agenda-count").is_none());
+    assert!(rt.find("next-empty").is_none());
+    for node in rt.elements() {
+        let text = node.text.unwrap_or_default();
+        assert!(
+            !text.contains("veraltet") && !text.contains("unvollständig") && !text.contains('@'),
+            "{text}"
+        );
+    }
+    let due = rt.state.derived.due.clone();
+    rt.click_by_role("button", "Status und Hinweise");
+    rt.frame(0.);
+    assert!(rt.find("status-details").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("status-stale"))
+    );
+    assert_eq!(rt.state.derived.due, due);
+    assert!(rt.state.effects.is_empty());
+}
+
+#[test]
+fn compact_agenda_footer_icons_explain_their_actions_on_hover() {
+    let mut rt = runtime(Surface::Agenda, true);
+    rt.frame(0.);
+    for (key, label) in [
+        ("open-settings", "Einstellungen"),
+        ("presentation-mode", "Präsentationsmodus"),
+        ("health-toggle", "Schutzdetails"),
+        ("new-event", "Neuer Termin"),
+        ("agenda-refresh", "Aktualisieren"),
+    ] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_move(x, y);
+        for _ in 0..75 {
+            rt.frame(1. / 60.);
+        }
+        assert_eq!(
+            rt.help_tooltip().map(|(text, _)| text),
+            Some(label),
+            "{key}"
+        );
+        assert!(rt.state.effects.is_empty());
+    }
+}
+
+#[test]
 fn the_next_join_sits_inline_to_the_right_of_the_next_title() {
     let mut rt = runtime(Surface::Agenda, true);
     rt.frame(0.0);

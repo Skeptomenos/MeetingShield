@@ -7,10 +7,11 @@ OUTPUT_DIR=""
 SCENARIO="timeout"
 TIMEOUT_SECONDS=30
 USE_ZOMBIES=0
+RUNE=1
 CHILD_PID=""
 
 usage() {
-  echo "usage: $0 --app-bundle path --output-dir new-directory [--scenario timeout|close|reopen|dismiss|overlap|all] [--timeout seconds] [--zombies]" >&2
+  echo "usage: $0 [--rune|--legacy-swift] --app-bundle path --output-dir new-directory [--scenario timeout|close|reopen|dismiss|overlap|all] [--timeout seconds] [--zombies]" >&2
   exit 2
 }
 
@@ -53,6 +54,14 @@ trap 'exit 143' TERM
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --rune)
+      RUNE=1
+      shift
+      ;;
+    --legacy-swift)
+      RUNE=0
+      shift
+      ;;
     --app-bundle)
       [[ $# -ge 2 && -n "$2" ]] || usage
       APP_BUNDLE="$2"
@@ -89,6 +98,13 @@ case "$SCENARIO" in timeout|close|reopen|dismiss|overlap|all) ;; *) usage ;; esa
 APP_BUNDLE="$(cd "$APP_BUNDLE" && pwd -P)"
 APP_BINARY="$APP_BUNDLE/Contents/MacOS/MeetingShield"
 [[ -x "$APP_BINARY" && -f "$APP_BUNDLE/Contents/Info.plist" ]] || fail "exact app bundle is incomplete"
+expected_id="com.skeptomenos.meetingshield"
+if [[ "$RUNE" == 1 ]]; then
+  expected_id="$expected_id.rune"
+  [[ "$USE_ZOMBIES" == 0 ]] || usage
+fi
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")" == "$expected_id" ]] ||
+  fail "wrong runtime bundle; expected $expected_id"
 mkdir -p "$(dirname "$OUTPUT_DIR")"
 mkdir "$OUTPUT_DIR" || fail "output directory must not already exist"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
@@ -97,6 +113,7 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
   echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "app_bundle=$APP_BUNDLE"
   echo "app_binary=$APP_BINARY"
+  echo "bundle_id=$expected_id"
   echo "scenario=$SCENARIO"
   echo "timeout_seconds=$TIMEOUT_SECONDS"
   echo "zombies=$USE_ZOMBIES"
@@ -137,11 +154,18 @@ run_scenario() {
   isolated_home="$(mktemp -d "$run_dir/home.XXXXXX")"
   local stdout_file="$run_dir/stdout.log"
   local stderr_file="$run_dir/stderr.log"
+  mkdir "$run_dir/tmp"
+  local args=(--runtime-fallback-check "$scenario")
+  if [[ "$RUNE" == 1 ]]; then
+    args=(--demo --runtime-check "$scenario")
+  fi
   local env_args=(
     -u NSZombieEnabled -u NSDeallocateZombies
     -u MallocStackLogging -u MallocStackLoggingNoCompact
     -u MallocScribble -u MallocPreScribble -u MallocGuardEdges
     -u DYLD_INSERT_LIBRARIES
+    "HOME=$isolated_home"
+    "TMPDIR=$run_dir/tmp"
     "CFFIXED_USER_HOME=$isolated_home"
     "MEETING_SHIELD_RUNTIME_HOME=$isolated_home"
   )
@@ -151,7 +175,7 @@ run_scenario() {
 
   echo "Runtime fallback: $scenario (deadline ${TIMEOUT_SECONDS}s)"
   local started=$SECONDS
-  env "${env_args[@]}" "$APP_BINARY" --runtime-fallback-check "$scenario" >"$stdout_file" 2>"$stderr_file" &
+  env "${env_args[@]}" "$APP_BINARY" "${args[@]}" >"$stdout_file" 2>"$stderr_file" &
   CHILD_PID=$!
   {
     echo "scenario=$scenario"
@@ -184,6 +208,14 @@ run_scenario() {
     exit 78
   fi
   [[ "$status" -eq 0 ]] || fail "$scenario child exited with status $status"
+  if [[ "$RUNE" == 1 ]]; then
+    if grep -q '^RUNE_CHECK_' "$stderr_file" ||
+       [[ "$(grep '^RUNE_CHECK_' "$stdout_file" || true)" != "RUNE_CHECK_PASS $scenario" ]]; then
+      fail "$scenario requires exactly one matching Rune success marker"
+    fi
+    echo "assertions=passed" >>"$run_dir/result.txt"
+    return
+  fi
   if grep -q '^RUNTIME_CHECK result=' "$stderr_file"; then
     fail "$scenario emitted an unexpected runtime result on stderr"
   fi

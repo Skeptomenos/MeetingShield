@@ -59,6 +59,7 @@ fn base_state(now: chrono::DateTime<Local>) -> State {
         derived: crate::engine_adapter::Derived::default(),
         next_focus: None,
         agenda_day: None,
+        agenda_details: None,
         month: MonthView {
             expanded: false,
             month: first_of_month(now.date_naive()),
@@ -83,6 +84,34 @@ fn base_state(now: chrono::DateTime<Local>) -> State {
         effects: Vec::new(),
         last_action: None,
     }
+}
+
+/// The general demo deliberately includes one cached event. Keep this control case fresh.
+pub fn normal_agenda() -> State {
+    let mut state = state();
+    state.surface = Surface::Agenda;
+    for event in &mut state.events {
+        event.from_cache = false;
+    }
+    state.warnings.fetched_at = Some(state.now.timestamp());
+    state.refresh();
+    state
+}
+
+/// Cached meetings remain actionable when the latest calendar refresh is stale.
+pub fn stale_agenda() -> State {
+    let mut state = state();
+    state.surface = Surface::Agenda;
+    for event in &mut state.events {
+        event.from_cache = true;
+    }
+    state.warnings.fetched_at =
+        Some(state.now.timestamp() - shield_engine::sync::timing::REFRESH_STALE_SECONDS - 1);
+    state.health.level = HealthLevel::Partial;
+    state.health.title = "Kalenderdaten eventuell veraltet".into();
+    state.health.coverage = "Gespeicherte Termine sind möglicherweise nicht aktuell.".into();
+    state.refresh();
+    state
 }
 
 /// Settings scene for two independent Google desktop clients.

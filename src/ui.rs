@@ -661,8 +661,9 @@ mod tests {
         s.surface = Surface::Agenda;
         s.month.expanded = false;
         s.agenda_day = chrono::NaiveDate::from_ymd_opt(2026, 8, 31);
-        for height in [Surface::Agenda.size().1, 484.] {
-            let mut rt = Runtime::new(s.clone(), app_view, (368., height), Env::new(true, 2.));
+        let (width, full_height) = Surface::Agenda.size();
+        for height in [full_height, 424.] {
+            let mut rt = Runtime::new(s.clone(), app_view, (width, height), Env::new(true, 2.));
             rt.frame(0.);
             assert!(rt.find("month-week-5").is_some());
             for control in rt
@@ -672,8 +673,8 @@ mod tests {
             {
                 let [x, y, w, h] = control.rect;
                 assert!(
-                    x >= 0. && y >= 0. && x + w <= 368.1 && y + h <= height + 0.1,
-                    "{:?} outside 368x{height}: {:?}",
+                    x >= 0. && y >= 0. && x + w <= width + 0.1 && y + h <= height + 0.1,
+                    "{:?} outside {width}x{height}: {:?}",
                     control.key,
                     control.rect
                 );
@@ -701,12 +702,13 @@ mod tests {
         s.agenda_day = Some(last.start.date_naive());
         s.events.push(last);
         s.refresh();
-        let mut rt = Runtime::new(s, app_view, (368., 360.), Env::new(true, 2.));
+        let width = Surface::Agenda.size().0;
+        let mut rt = Runtime::new(s, app_view, (width, 360.), Env::new(true, 2.));
         rt.frame(0.);
         let key = "agenda-tray-scroll-target";
         assert!(rt.try_click(key).is_err());
         for _ in 0..12 {
-            rt.wheel(184., 160., -80.);
+            rt.wheel(width / 2., 160., -80.);
             rt.frame(crate::testkit::FRAME);
             if rt.try_click(key).is_ok() {
                 break;

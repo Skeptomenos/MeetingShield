@@ -49,6 +49,8 @@ The combined gate includes the surface checker regression tests and headless win
 - `script/rune_app.sh` assembles a local bundle. Use `script/rune_app.sh --verify-only` to recheck it without rebuilding.
 - `bash script/test_rune_app.sh` checks synthetic signed and unsigned bundles for unexpected OAuth files, invalid icon headers and invalid signature records.
 
+For the [compact agenda target](TECH.md#compact-agenda-target), verify the German panel at 340 × 480 pt with synthetic data. Check long titles, time, countdown and **Beitreten** for clipping. Trigger multiple warnings and verify one orange control beside the month opens all statuses and remedies. Check the clear state, calendar dot details, **Heute**, toolbar hover labels and keyboard access.
+
 For Orbit v6, check these behaviors with synthetic fixtures:
 
 - At 1,440 × 900 pt, check that the clock, title and button group each center at x = 720. Resize across the point where the right agenda fits. Verify no overlap or horizontal shift, scrolling near **Jetzt** and access to every reminder with the agenda hidden.
@@ -62,7 +64,9 @@ For Orbit v6, check these behaviors with synthetic fixtures:
 - Test short-press confirmation, interrupted holds and the three-second threshold. Verify that dismissing one occurrence leaves overlapping reminders active.
 - For the planned one-minute default, test a fresh store separately from a saved two-minute preference and a calendar override. Check the scheduled alert time after reload.
 
-The native fallback check covers only the strip. Headless checks cannot establish menu bar anchoring, focus dismissal, settings window behavior or overlay placement across displays.
+Native verification target: confirm `script/build_and_run.sh` selects Rune by default. For each native scenario, use `target/debug/meeting-shield --demo --runtime-check <scenario>` with `timeout`, `close`, `reopen`, `dismiss` or `overlap`. Verify the strip lifecycle and that remaining or subsequent alerts stay reachable. Run legacy Swift checks only by explicit selection and label their evidence separately.
+
+Open the Settings preview and compare it with the shared Rune Shield. Confirm that preview actions neither launch a browser nor alter live reminders. `script/rune_native_window_check.sh` alone covers only strip size and exit. Headless checks cannot establish menu bar anchoring, focus dismissal, settings window behavior or overlay placement across displays.
 
 ### Multiple Google desktop clients
 

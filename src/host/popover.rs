@@ -122,12 +122,26 @@ mod tests {
             &screen,
             20,
             24,
-            ((80, 36), (1100, 500)),
+            ((80, 36), (1100, 440)),
         );
         assert_eq!(panel.position, Some((88, 44)));
-        assert_eq!(panel.physical_size, Some((368, 484)));
+        assert_eq!(panel.physical_size, Some((340, 424)));
         let full = options(&[screen], Some([900, 0, 40, 24]));
-        assert_eq!(full.physical_size, Some((368, 620)));
+        assert_eq!(full.position, Some((750, 32)));
+        assert_eq!(full.physical_size, Some((340, 480)));
+    }
+
+    #[test]
+    fn narrow_retina_work_area_clamps_both_dimensions_inside_the_dock() {
+        let panel = place(
+            WindowOptions::default(),
+            &screen(-1920, 2.),
+            -50,
+            48,
+            ((-700, 60), (640, 900)),
+        );
+        assert_eq!(panel.position, Some((-684, 76)));
+        assert_eq!(panel.physical_size, Some((608, 868)));
     }
 
     #[test]
@@ -136,7 +150,7 @@ mod tests {
         let panel = options(&screens, Some([-1000, 0, 80, 48]));
         assert_eq!(panel.position, Some((-960 - size::AGENDA.0 as i32, 64)));
         assert!(panel.transparent && panel.borderless && !panel.resizable && !panel.click_through);
-        assert_eq!(panel.physical_size, Some((736, 1240)));
+        assert_eq!(panel.physical_size, Some((680, 960)));
         assert_eq!(panel.min_size, Some((0., 0.)));
         let edge = options(&screens, Some([1880, 0, 40, 24]));
         assert_eq!(edge.position, Some((1912 - size::AGENDA.0 as i32, 32)));

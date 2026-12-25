@@ -16,6 +16,7 @@ use crate::ui;
 
 mod calendar;
 mod coverage;
+mod status;
 use coverage::Coverage;
 pub const PREFERRED_WIDTH: f32 = crate::state::size::AGENDA.0;
 
@@ -57,21 +58,6 @@ const SHIELD_OFF: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M12 3 19 6v5c0 4.2-2.9 7.9-7 9-4.1-1.1-7-4.8-7-9V6l7-3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m8.6 9.4 6.8 6.8M15.4 9.4l-6.8 6.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
 };
-const WARNING: Icon = Icon {
-    name: "warning",
-    view: 24.0,
-    body: r#"<path d="M12 4.5 21 20H3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 9.8v4.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="12" cy="17" r="0.9" fill="currentColor"/>"#,
-};
-const BELL_OFF: Icon = Icon {
-    name: "bell-off",
-    view: 24.0,
-    body: r#"<path d="M7 9a5 5 0 0 1 8.6-3.5M18 10.5V16l1.6 2.2H8.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10.5v5.5L3.6 18.2h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="m3 3 18 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-};
-const COPY: Icon = Icon {
-    name: "copy",
-    view: 24.0,
-    body: r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M15 9V5.5A1.5 1.5 0 0 0 13.5 4H5.5A1.5 1.5 0 0 0 4 5.5v8A1.5 1.5 0 0 0 5.5 15H9" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
-};
 const REFRESH: Icon = Icon {
     name: "agenda-refresh",
     view: 24.0,
@@ -102,10 +88,10 @@ const GEAR: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M12 15.4a3.4 3.4 0 1 0 0-6.8 3.4 3.4 0 0 0 0 6.8Z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M19.3 13.5a7.6 7.6 0 0 0 0-3l2-1.4-2-3.5-2.3 1a7.7 7.7 0 0 0-2.6-1.5L14.1 2.5H9.9L9.6 5.1a7.7 7.7 0 0 0-2.6 1.5l-2.3-1-2 3.5 2 1.4a7.6 7.6 0 0 0 0 3l-2 1.4 2 3.5 2.3-1a7.7 7.7 0 0 0 2.6 1.5l.3 2.6h4.2l.3-2.6a7.7 7.7 0 0 0 2.6-1.5l2.3 1 2-3.5-2-1.4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
 };
-const CHECKMARK: Icon = Icon {
-    name: "checkmark",
+const PRESENTATION: Icon = Icon {
+    name: "presentation",
     view: 24.0,
-    body: r#"<path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M3 4h18v13H3zM12 17v4m-5 0h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 fn icon_button(
@@ -121,6 +107,8 @@ fn icon_button(
         .label(label.to_string())
         .help(label.to_string())
         .focusable(true)
+        .tab_always(true)
+        .press_on_return()
         .size(22.0, 22.0)
         .center()
         .radius(5.0)
@@ -140,17 +128,17 @@ pub fn view(state: &State) -> El {
     let day = state.agenda_day.unwrap_or(state.month.today);
     let coverage = Coverage::new(state);
     let events = state.agenda();
-    let mut body = col().w_full().gap(12.0).px(16.0).py(12.0);
-    if state.health_expanded || state.health.level != HealthLevel::Healthy {
-        body = body.child(health_details(state, coverage.verified(day)));
-    }
-    if state.warnings.any() {
-        body = body.child(warnings(state));
-    }
-    body = body
+    let mut body = col()
+        .w_full()
+        .gap(6.)
+        .px(12.)
+        .py(8.)
         .child(calendar::month(state, day, &events, &coverage))
-        .child(ui::divider(&t))
-        .child(agenda_section(state, day, events, &coverage));
+        .child(ui::divider(&t));
+    if state.health_expanded {
+        body = body.child(status::details(state));
+    }
+    body = body.child(agenda_section(state, day, events, &coverage));
 
     col()
         .key("agenda")
@@ -159,6 +147,7 @@ pub fn view(state: &State) -> El {
         .fill(t.bg)
         .child(
             col()
+                .key("agenda-scroll")
                 .w_full()
                 .min_h(0.0)
                 .grow(1.0)
@@ -170,131 +159,32 @@ pub fn view(state: &State) -> El {
 
 fn health_toggle(state: &State) -> El {
     let t = ui::theme(state);
-    let (def, color) = match state.health.level {
-        HealthLevel::Healthy => (&SHIELD_CHECK, t.text2),
-        HealthLevel::Partial => (&SHIELD_WARNING, t.warning),
-        HealthLevel::Unavailable => (&SHIELD_OFF, t.warning),
+    let def = match state.health.level {
+        HealthLevel::Healthy => &SHIELD_CHECK,
+        HealthLevel::Partial => &SHIELD_WARNING,
+        HealthLevel::Unavailable => &SHIELD_OFF,
     };
     el().key("health-toggle")
         .role("button")
         .label("Schutzdetails")
-        .a11y_value(state.health.title.clone())
+        .help("Schutzdetails")
         .expanded(state.health_expanded)
         .focusable(true)
-        .px(3.0)
-        .py(2.0)
+        .tab_always(true)
+        .press_on_return()
+        .size(32., 32.)
+        .center()
         .radius(5.0)
         .motion(motion::SNAPPY)
-        .on_press(ui::on(Action::ToggleHealth))
-        .child(icon(def, 16.0).color(color))
-}
-
-fn health_details(state: &State, verified: bool) -> El {
-    let t = ui::theme(state);
-    let mut details = col().w_full().gap(7.0).child(
-        row()
-            .w_full()
-            .items_center()
-            .child(
-                text(&state.health.title)
-                    .font(TextStyle::new(12.0, 500.0))
-                    .color(t.text),
-            )
-            .child(el().grow(1.0))
-            .child(icon_button(
-                "health-copy",
-                &COPY,
-                12.0,
-                "Schutzdetails kopieren",
-                t.text2,
-                Action::CopyHealthSummary,
-            )),
-    );
-    if verified || state.health.level == HealthLevel::Unavailable {
-        details = details.child(ui::caption(&t, &state.health.coverage));
-    }
-    details = details.child(ui::caption(&t, &state.health.schedule));
-
-    if !state.health.actions.is_empty() {
-        let mut actions = row().items_center().gap(14.0);
-        for action in &state.health.actions {
-            actions = actions.child(health_action_button(&t, *action));
-        }
-        details = details.child(actions);
-    }
-    details
-}
-
-fn health_action_button(t: &ui::Tok, action: HealthAction) -> El {
-    let label = match action {
-        HealthAction::Refresh => "Aktualisieren",
-        HealthAction::Reconnect => "Neu verbinden",
-        HealthAction::OpenSettings => "Einstellungen",
-    };
-    el().key(format!(
-        "health-{}",
-        action.label().to_lowercase().replace(' ', "-")
-    ))
-    .role("button")
-    .label(label)
-    .focusable(true)
-    .px(2.0)
-    .py(1.0)
-    .radius(4.0)
-    .motion(motion::SNAPPY)
-    .on_press(ui::on(Action::PerformHealth(action)))
-    .child(
-        text(label)
-            .font(TextStyle::new(12.0, 400.0))
-            .color(t.accent),
-    )
-}
-
-fn warnings(state: &State) -> El {
-    let t = ui::theme(state);
-    let mut section = col().w_full().gap(6.0);
-
-    if state.warnings.persistence {
-        section = section.child(
-            el().key("persistence-warning-settings")
-                .role("button")
-                .label("Speicher prüfen")
-                .focusable(true)
-                .on_press(ui::on(Action::OpenSettings))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(5.0)
-                        .child(icon(&WARNING, 12.0).color(t.warning))
-                        .child(text("Speicher prüfen").font(type_::LABEL).color(t.warning)),
-                ),
-        );
-    }
-    if let Some(notification) = &state.warnings.notification {
-        section = section.child(warning_line(state, notification, &BELL_OFF));
-    }
-    if let Some(status) = &state.warnings.status {
-        section = section.child(warning_line(state, status, &WARNING));
-    }
-    if state.warnings.connecting {
-        section = section.child(
-            row().items_center().gap(5.0).child(
-                text("Google Kalender wird verbunden …")
-                    .font(type_::LABEL)
-                    .color(t.text2),
-            ),
-        );
-    }
-    section
-}
-
-fn warning_line(state: &State, message: &str, def: &'static Icon) -> El {
-    let t = ui::theme(state);
-    row()
-        .items_center()
-        .gap(5.0)
-        .child(icon(def, 12.0).color(t.warning))
-        .child(text(message).font(type_::LABEL).color(t.warning).wrap())
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            s.dispatch(Action::ToggleHealth);
+            tx.scroll_to_instant("agenda-scroll", 0., 0.);
+        })
+        .child(icon(def, 17.0).color(if state.health_expanded {
+            t.accent
+        } else {
+            t.text2
+        }))
 }
 
 /// The meetings that start at the same instant as the one the hero shows, in agenda order.
@@ -341,16 +231,89 @@ fn source(state: &State, event: &Event) -> String {
 fn eta(state: &State, event: &Event) -> String {
     let remaining = ui::countdown(event.start, state.now);
     if event.start > state.now {
-        format!("In {remaining}")
+        format!("in {remaining}")
     } else {
         remaining
     }
 }
 
+fn calendar_color(state: &State, event: &Event) -> Color {
+    let t = ui::theme(state);
+    state
+        .event_calendar(event)
+        .and_then(|c| c.color.as_deref())
+        .and_then(rune::hex)
+        .unwrap_or_else(|| {
+            let mut hash = DefaultHasher::new();
+            (&event.account_id, &event.calendar_id).hash(&mut hash);
+            [t.accent, t.success, t.text2][(hash.finish() % 3) as usize]
+        })
+}
+
+fn info_button(state: &State, event: &Event, hero: bool) -> El {
+    let id = event.id.clone();
+    let t = ui::theme(state);
+    let mut hint = source(state, event);
+    if let Some(link) = event.link() {
+        hint.push_str(" · ");
+        hint.push_str(link.kind.label());
+    }
+    el().key(if hero {
+        "next-info".into()
+    } else {
+        format!("agenda-info-{id}")
+    })
+    .role("button")
+    .label(format!("Details zu {}", event.title))
+    .help(hint)
+    .expanded(state.agenda_details.as_ref() == Some(&id))
+    .focusable(true)
+    .tab_always(true)
+    .press_on_return()
+    .size(24., 28.)
+    .center()
+    .shrink_by(0.)
+    .radius(6.)
+    .focus_ring(2., 1., t.text)
+    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+        s.agenda_details = (s.agenda_details.as_ref() != Some(&id)).then(|| id.clone());
+        if s.agenda_details.is_some() {
+            tx.scroll_into_view("agenda-details");
+        }
+    })
+    .child(
+        el().size(9., 9.)
+            .radius(4.5)
+            .fill(calendar_color(state, event)),
+    )
+}
+
+fn with_details(section: El, state: &State, event: &Event, hero: bool) -> El {
+    if state.agenda_details.as_ref() != Some(&event.id) {
+        return section;
+    }
+    let t = ui::theme(state);
+    let mut details = col().key("agenda-details").w_full().px(6.).gap(2.).child(
+        text(source(state, event))
+            .key(if hero {
+                "next-source".into()
+            } else {
+                format!("agenda-source-{}", event.id)
+            })
+            .font(type_::LABEL)
+            .color(t.text2)
+            .wrap(),
+    );
+    if let Some(link) = event.link() {
+        details = details.child(text(link.kind.label()).font(type_::LABEL).color(t.text2));
+    }
+    section.child(details)
+}
+
 fn next_section(state: &State, event: &Event) -> El {
     let t = ui::theme(state);
     let group = simultaneous(state, event);
-    let mut section = col().key("next-hero").w_full().gap(8.0);
+    let mut section = col().key("next-hero").w_full().gap(3.0);
     if group.len() > 1 {
         section = section.child(switcher(state, &group, event));
     }
@@ -363,29 +326,15 @@ fn next_section(state: &State, event: &Event) -> El {
             ui::clock_time(event.end)
         )
     };
-    if let Some(link) = event.link() {
-        time.push_str(" · ");
-        time.push_str(link.kind.label());
-    }
+    time.push_str(" · ");
+    time.push_str(&eta(state, event));
     let info = col()
         .min_w(0.0)
         .grow(1.0)
-        .gap(4.0)
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(el().size(8.0, 8.0).radius(4.0).fill(t.accent))
-                .child(
-                    text(eta(state, event))
-                        .key("agenda-countdown")
-                        .font(TextStyle::new(12.0, 550.0))
-                        .color(t.accent),
-                ),
-        )
+        .gap(2.0)
         .child(
             text(&event.title)
-                .font(TextStyle::new(18.0, 600.0))
+                .font(TextStyle::new(16.0, 600.0))
                 .color(t.text)
                 .truncate()
                 .key("next-title"),
@@ -396,15 +345,14 @@ fn next_section(state: &State, event: &Event) -> El {
                 .color(t.text2)
                 .truncate()
                 .key("next-detail"),
-        )
-        .child(
-            text(source(state, event))
-                .font(TextStyle::new(12.0, 400.0))
-                .color(t.accent)
-                .truncate()
-                .key("next-source"),
         );
-    let mut hero = row().w_full().items_center().gap(10.0).py(14.0).child(info);
+    let mut hero = row()
+        .w_full()
+        .items_center()
+        .gap(4.)
+        .py(3.)
+        .child(info_button(state, event, true))
+        .child(info);
     if event.has_link() {
         hero = hero.child(
             ui::button(
@@ -414,24 +362,16 @@ fn next_section(state: &State, event: &Event) -> El {
                 ui::ButtonKind::Primary,
                 Action::OpenEvent(event.id.clone()),
             )
-            .size(84.0, 36.0)
+            .size(82.0, 32.0)
             .focus_ring(2.0, 3.0, t.text)
             .shrink_by(0.0),
         );
     }
-    section = section.child(hero);
+    section = with_details(section.child(hero), state, event, true);
     if state.can_alert_again(event) {
         section = section.child(alert_again(&t, event));
     }
     section
-}
-
-fn hue(t: &ui::Tok, group: &[&Event], event: &Event) -> Color {
-    let second = group
-        .iter()
-        .position(|candidate| candidate.id == event.id)
-        .is_some_and(|index| index % 2 == 1);
-    if second { t.success } else { t.accent }
 }
 
 /// The chip row that chooses one of the meetings starting together.
@@ -446,7 +386,7 @@ fn switcher(state: &State, group: &[&Event], selected: &Event) -> El {
         .w_full()
         .gap(6.0);
     for (index, event) in group.iter().enumerate() {
-        let tint = hue(&t, group, event);
+        let tint = calendar_color(state, event);
         let on = event.id == selected.id;
         chips = chips.child(
             el().key(format!("next-switch-{index}"))
@@ -474,7 +414,7 @@ fn switcher(state: &State, group: &[&Event], selected: &Event) -> El {
                         .child(
                             text(&event.title)
                                 .font(TextStyle::new(12.0, if on { 650.0 } else { 500.0 }))
-                                .color(if on { tint } else { t.text2 })
+                                .color(if on { t.accent } else { t.text2 })
                                 .max_lines(1)
                                 .truncate()
                                 .grow(1.0)
@@ -548,15 +488,24 @@ fn agenda_section(
             .color(t.text2),
         );
     }
-    let mut section = col().w_full().gap(8.0).child(heading);
+    let mut section = col().w_full().gap(3.0).child(heading);
     if let Some((key, message)) = coverage.notice(day) {
-        section = section.child(
-            text(message)
-                .key(key)
-                .font(type_::LABEL)
-                .color(t.text2)
-                .wrap(),
-        );
+        if !events.is_empty()
+            && matches!(
+                state.agenda_coverage(),
+                crate::state::AgendaCoverage::Partial | crate::state::AgendaCoverage::Unknown
+            )
+        {
+            section = section.child(el().key(key).role("status").label(message));
+        } else {
+            section = section.child(
+                text(message)
+                    .key(key)
+                    .font(type_::LABEL)
+                    .color(t.text2)
+                    .wrap(),
+            );
+        }
     } else if events.is_empty() {
         return section.child(
             text(if day == state.month.today {
@@ -588,62 +537,50 @@ fn agenda_section(
         } else {
             ui::clock_time(event.start)
         };
-        let tint = state
-            .event_calendar(event)
-            .and_then(|c| c.color.as_deref())
-            .and_then(rune::hex)
-            .unwrap_or(t.success);
-        let mut info = col().grow(1.0).min_w(0.0).gap(3.0).child(
-            text(&event.title)
-                .font(TextStyle::new(14.0, 600.0))
-                .color(t.text)
-                .truncate(),
-        );
-        if let Some(link) = event.link() {
-            info = info.child(
-                text(link.kind.label())
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(t.text2),
-            );
-        }
-        info = info.child(
-            text(source(state, event))
-                .key(format!("agenda-source-{}", event.id))
-                .font(TextStyle::new(12.0, 400.0))
-                .color(t.accent)
-                .truncate(),
-        );
         let mut agenda_row = row()
             .key(format!("agenda-{}", event.id))
-            .w_full()
+            .grow(1.)
+            .min_w(0.)
+            .h(30.)
             .items_center()
-            .px(12.0)
-            .py(4.0)
-            .gap(10.0)
+            .gap(6.)
             .child(
                 text(time_text)
                     .font(TextStyle::new(
-                        if event.all_day { 12.0 } else { 14.0 },
+                        if event.all_day { 11.0 } else { 13.0 },
                         500.0,
                     ))
-                    .color(t.text)
+                    .color(t.text2)
                     .w(if event.all_day { 64.0 } else { 44.0 }),
             )
             .child(
-                el().w(2.0)
-                    .h(if event.has_link() { 56.0 } else { 40.0 })
-                    .fill(tint),
-            )
-            .child(info);
+                text(&event.title)
+                    .font(TextStyle::new(13., 500.))
+                    .color(t.text)
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate(),
+            );
         if event.has_link() {
             agenda_row = agenda_row
                 .role("button")
                 .label(format!("{} beitreten", event.title))
                 .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .focus_ring(2., 1., t.text)
                 .on_press(ui::on(Action::OpenEvent(event.id.clone())))
                 .child(icon(&OPEN_MEETING, 16.0).color(t.text2));
         }
-        section = section.child(agenda_row);
+        section = section.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.)
+                .child(info_button(state, event, false))
+                .child(agenda_row),
+        );
+        section = with_details(section, state, event, false);
         if state.can_alert_again(event) {
             section = section.child(alert_again(&t, event));
         }
@@ -666,83 +603,68 @@ fn alert_again(t: &ui::Tok, event: &Event) -> El {
 
 fn bottom_bar(state: &State) -> El {
     let t = ui::theme(state);
-    let mut mark = el()
-        .size(13.0, 13.0)
-        .center()
-        .radius(3.0)
-        .fill(if state.presentation_mode {
-            t.accent
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if state.presentation_mode {
-                t.accent
-            } else {
-                t.control_off
-            },
-        );
-    if state.presentation_mode {
-        mark = mark.child(icon(&CHECKMARK, 9.0).color(t.on_accent));
-    }
-
     col().w_full().child(ui::divider(&t)).child(
         row()
             .w_full()
             .items_center()
-            .gap(8.0)
-            .px(16.0)
-            .py(9.0)
+            .px(12.0)
+            .py(3.0)
             .fill(t.sidebar)
             .child(
-                el().key("open-settings")
-                    .role("button")
-                    .label("Einstellungen")
-                    .focusable(true)
-                    .on_press(ui::on(Action::OpenSettings))
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(6.0)
-                            .child(icon(&GEAR, 15.0).color(t.text2))
-                            .child(text("Einstellungen …").font(type_::LABEL).color(t.text)),
-                    ),
+                icon_button(
+                    "open-settings",
+                    &GEAR,
+                    17.,
+                    "Einstellungen",
+                    t.text2,
+                    Action::OpenSettings,
+                )
+                .size(32., 32.),
             )
             .child(el().grow(1.0))
             .child(
-                el().key("presentation-mode")
-                    .role("checkbox")
-                    .label("Präsentationsmodus")
-                    .checked(state.presentation_mode)
-                    .focusable(true)
-                    .motion(motion::SNAPPY)
-                    .on_press(ui::on(Action::TogglePresentation(!state.presentation_mode)))
-                    .child(
-                        row().items_center().gap(6.0).child(mark).child(
-                            text("Präsentation")
-                                .font(TextStyle::new(11.0, 400.0))
-                                .color(t.text),
-                        ),
-                    ),
+                icon_button(
+                    "presentation-mode",
+                    &PRESENTATION,
+                    18.,
+                    "Präsentationsmodus",
+                    if state.presentation_mode {
+                        t.accent
+                    } else {
+                        t.text2
+                    },
+                    Action::TogglePresentation(!state.presentation_mode),
+                )
+                .role("checkbox")
+                .checked(state.presentation_mode)
+                .size(32., 32.),
             )
+            .child(el().grow(1.))
             .child(health_toggle(state))
-            .child(icon_button(
-                "new-event",
-                &PLUS,
-                13.0,
-                "Neuer Termin",
-                t.text2,
-                Action::OpenNewEvent,
-            ))
-            .child(icon_button(
-                "agenda-refresh",
-                &REFRESH,
-                16.0,
-                "Aktualisieren",
-                t.text2,
-                Action::PerformHealth(HealthAction::Refresh),
-            )),
+            .child(el().grow(1.))
+            .child(
+                icon_button(
+                    "new-event",
+                    &PLUS,
+                    18.0,
+                    "Neuer Termin",
+                    t.text2,
+                    Action::OpenNewEvent,
+                )
+                .size(32., 32.),
+            )
+            .child(el().grow(1.))
+            .child(
+                icon_button(
+                    "agenda-refresh",
+                    &REFRESH,
+                    16.0,
+                    "Aktualisieren",
+                    t.text2,
+                    Action::PerformHealth(HealthAction::Refresh),
+                )
+                .size(32., 32.),
+            ),
     )
 }
 
@@ -780,6 +702,66 @@ mod tests {
         for _ in 0..3 {
             rt.frame(1.0 / 60.0);
         }
+    }
+
+    #[test]
+    fn compact_agenda_shows_time_and_discloses_source_without_joining() {
+        let mut rt = Runtime::new(
+            agenda_state(),
+            ui::app_view,
+            (340., 480.),
+            Env::new(true, 2.),
+        );
+        rt.frame(0.);
+        let labels = rt.elements();
+        assert!(
+            labels.iter().any(|e| e.text.as_deref() == Some("Heute")
+                && e.key.as_deref() == Some("agenda-heading"))
+        );
+        assert!(labels.iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|s| s.contains(" · in 2 Min."))
+        }));
+        assert!(!labels.iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|s| s.contains('@') || s == "Einstellungen …" || s == "Präsentation")
+        }));
+        click(&mut rt, "next-info");
+        assert!(rt.find("next-source").is_some());
+        assert!(rt.state.effects.is_empty());
+        click(&mut rt, "next-info");
+        assert!(rt.find("next-source").is_none());
+    }
+
+    #[test]
+    fn last_row_disclosure_scrolls_its_source_into_view() {
+        let mut state = crate::demo::timeline();
+        state.surface = Surface::Agenda;
+        let last = state.agenda().last().unwrap().id.clone();
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        for _ in 0..10 {
+            rt.wheel(160., 300., -80.);
+            rt.frame(1. / 60.);
+        }
+        click(&mut rt, &format!("agenda-info-{last}"));
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+        let key = format!("agenda-source-{last}");
+        let source = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_ref() == Some(&key))
+            .unwrap();
+        assert!(source.visible[3] >= source.rect[3] - 0.5);
+        assert!(rt.state.effects.is_empty());
+        rt.update(|s, _| {
+            s.dispatch(Action::ShowNextMonth);
+        });
+        assert!(rt.state.agenda_details.is_none());
     }
 
     #[test]
@@ -968,13 +950,15 @@ mod tests {
             account.email,
             rt.state.calendar_display_name(calendar)
         );
+        let id = event.id.clone();
+        click(&mut rt, "next-info");
         assert!(
             rt.elements()
                 .iter()
                 .any(|e| e.key.as_deref() == Some("next-source")
                     && e.text.as_deref() == Some(source.as_str()))
         );
-        assert!(rt.find(&format!("agenda-{}", event.id)).is_none());
+        assert!(rt.find(&format!("agenda-{id}")).is_none());
     }
 
     #[test]
@@ -1000,7 +984,9 @@ mod tests {
                 .and_then(|e| e.text)
                 .unwrap()
         };
+        click(&mut rt, "next-info");
         assert_eq!(source_for(&rt, "next-source"), "studio@example.com · Team");
+        click(&mut rt, &format!("agenda-info-{id}"));
         assert_eq!(
             source_for(&rt, &format!("agenda-source-{id}")),
             "privat@example.com · Team"
@@ -1070,10 +1056,10 @@ mod tests {
         let mut rt = runtime(state);
         rt.frame(0.0);
         let (week, _) = rt.presented("month-week-0").expect("week row");
-        assert!((week[2] - (PREFERRED_WIDTH - 32.0)).abs() < 0.5);
-        let column = (PREFERRED_WIDTH - 32.0) / 7.0;
+        assert!((week[2] - (PREFERRED_WIDTH - 24.0)).abs() < 0.5);
+        let column = (PREFERRED_WIDTH - 24.0) / 7.0;
         let (cell, _) = rt.presented("month-day-1").expect("day 1");
-        let expected = 16.0 + column * (first.weekday().num_days_from_monday() as f32 + 0.5);
+        let expected = 12.0 + column * (first.weekday().num_days_from_monday() as f32 + 0.5);
         assert!((cell[0] + cell[2] / 2.0 - expected).abs() < 0.5);
     }
 
@@ -1337,9 +1323,9 @@ mod tests {
         let s = agenda_state();
         let mut event = s.events[0].clone();
         for (seconds, expected) in [
-            (6300, "In 1 Std. 45 Min."),
-            (120, "In 2 Min."),
-            (59, "In <1 Min."),
+            (6300, "in 1 Std. 45 Min."),
+            (120, "in 2 Min."),
+            (59, "in <1 Min."),
             (0, "Jetzt"),
         ] {
             event.start = s.now + chrono::Duration::seconds(seconds);

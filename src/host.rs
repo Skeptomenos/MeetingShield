@@ -32,6 +32,7 @@
 mod overlays;
 mod popover;
 mod power;
+mod runtime_check;
 mod tray;
 mod window;
 
@@ -283,14 +284,19 @@ fn fullscreen_key(state: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) 
 
 /// Launches the app for `mode`.
 pub fn launch(mode: Mode, scenes: &'static [Scene]) {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some(result) = runtime_check::run_if_requested(&args) {
+        if result == std::process::ExitCode::FAILURE {
+            std::process::exit(1);
+        }
+        return;
+    }
     let _ = MODE.set(mode);
     #[cfg(target_os = "macos")]
     rune::prewarm_gpu();
     let surface = mode.surface();
     if mode.is_demo() {
-        if !rune::is_headless()
-            && fullscreen_requested(&std::env::args().skip(1).collect::<Vec<_>>())
-        {
+        if !rune::is_headless() && fullscreen_requested(&args) {
             rune::run_windows(move |displays| fullscreen_demo(displays, scenes));
             return;
         }

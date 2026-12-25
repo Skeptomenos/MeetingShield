@@ -21,7 +21,7 @@ pub const APP_NAME: &str = "Meeting Shield";
 /// Window sizes in points, one per surface.
 pub mod size {
     /// Menu bar popover.
-    pub const AGENDA: (f32, f32) = (368.0, 620.0);
+    pub const AGENDA: (f32, f32) = (340.0, 480.0);
     /// Settings window.
     pub const SETTINGS: (f32, f32) = (800.0, 560.0);
     /// Full-screen alert.
@@ -1623,6 +1623,8 @@ pub struct State {
     /// `None` follows [`MonthView::today`], which is the day the agenda showed before a day
     /// could be picked, so the default needs no writer.
     pub agenda_day: Option<NaiveDate>,
+    /// Volatile agenda disclosure. Only one occurrence can show its source at a time.
+    pub agenda_details: Option<String>,
     pub next_focus: Option<String>,
     pub health: Health,
     pub warnings: Warnings,
@@ -2530,6 +2532,13 @@ impl State {
             .engine
             .reconcile(&prefs, &self.events, self.now.timestamp(), window_end);
         self.derived = derived;
+        if self
+            .agenda_details
+            .as_ref()
+            .is_some_and(|id| !self.derived.agenda.contains(id))
+        {
+            self.agenda_details = None;
+        }
         if self.warnings.browser_failure.is_some() && self.browser_failure().is_none() {
             self.clear_browser_failure();
         }
@@ -2831,10 +2840,15 @@ impl State {
                 self.month.expanded = !self.month.expanded;
             }
             Action::SelectAgendaDay(date) => {
+                self.agenda_details = None;
                 self.agenda_day = (date != self.month.today).then_some(date);
             }
-            Action::ShowToday => self.agenda_day = None,
+            Action::ShowToday => {
+                self.agenda_details = None;
+                self.agenda_day = None;
+            }
             Action::ShowPreviousMonth | Action::ShowNextMonth => {
+                self.agenda_details = None;
                 self.month.month = first_of_month(self.agenda_day.unwrap_or(self.month.today));
                 self.month
                     .shift(if matches!(action, Action::ShowNextMonth) {
@@ -3689,6 +3703,7 @@ impl Default for State {
             derived: crate::engine_adapter::Derived::default(),
             month: MonthView::default(),
             agenda_day: None,
+            agenda_details: None,
             next_focus: None,
             health: Health::default(),
             warnings: Warnings::default(),
@@ -4755,8 +4770,12 @@ mod tests {
 
     #[test]
     fn orbit_window_sizes_match_the_native_host() {
-        assert_eq!(Surface::Agenda.size(), (368.0, 620.0));
+        assert_eq!(Surface::Agenda.size(), (340.0, 480.0));
         assert_eq!(Surface::Settings.size(), (800.0, 560.0));
+        assert_eq!(Surface::Migration.size(), (800.0, 560.0));
+        assert_eq!(Surface::Alert.size(), (900.0, 720.0));
+        assert_eq!(Surface::Fallback.size(), (548.0, 86.0));
+        assert_eq!(size::COMPACT, (470.0, 304.0));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! cargo run                                    # menu bar app, real engine, disconnected start
 //! cargo run -- --surface settings              # the settings window instead of the agenda
 //! cargo run -- --demo                          # synthetic state, no native service
+//! cargo run -- --demo --runtime-check timeout  # isolated native Join lifecycle
 //! cargo run -- --scene alert --snap out.png    # headless render of one surface
 //! cargo run -- --demo --surface alert \
 //!   --scene alert-stress --snap out.png        # the alert's worst case in its own window
@@ -34,6 +35,8 @@ mod isolation_tests;
 /// the demo launch (see [`host::Mode`]). `migration` renders the read-only Swift migration report.
 const SCENES: &[host::Scene] = &[
     ("agenda", |s| s.surface = Surface::Agenda),
+    ("agenda-normal", |s| *s = demo::normal_agenda()),
+    ("agenda-stale", |s| *s = demo::stale_agenda()),
     ("alert", |s| s.surface = Surface::Alert),
     ("alert-timeline", |s| *s = demo::timeline()),
     // The full-screen alert's worst case, for `--surface alert`: two meetings at once, a
@@ -124,6 +127,29 @@ const SCENES: &[host::Scene] = &[
 
 fn main() {
     host::launch(host::Mode::from_args(std::env::args().skip(1)), SCENES);
+}
+
+#[test]
+fn agenda_scenes_route_to_distinct_synthetic_coverage_states() {
+    use meeting_shield::state::AgendaCoverage;
+    for (name, coverage, cached) in [
+        ("agenda-normal", AgendaCoverage::Complete, false),
+        ("agenda-stale", AgendaCoverage::Partial, true),
+    ] {
+        let mode = host::Mode::from_args(["--scene".to_owned(), name.to_owned()]);
+        assert!(mode.is_demo());
+        let (_, scene) = SCENES
+            .iter()
+            .find(|(key, _)| *key == name)
+            .expect("agenda scene");
+        let mut state = demo::multiclient();
+        scene(&mut state);
+        assert_eq!(state.surface, Surface::Agenda);
+        assert_eq!(state.agenda_coverage(), coverage);
+        assert_eq!(state.alert.count(), 2);
+        assert!(state.events.iter().all(|event| event.from_cache == cached));
+        assert!(state.effects.is_empty());
+    }
 }
 
 #[test]

@@ -39,22 +39,28 @@ fn ivory() -> Tok {
 
 pub fn view(state: &State) -> El {
     let t = ivory();
+    let card = row()
+        .key("settings-card")
+        .w_full()
+        .h_full()
+        .child(sidebar(state, t))
+        .child(page(state, &t));
     row()
         .key("settings")
         .w_full()
         .h_full()
         .fill(t.bg)
         .center()
-        .child(
-            row()
-                .key("settings-card")
-                .w_full()
-                .h_full()
-                .child(sidebar(state, t))
-                .child(page(state, &t)),
-        )
-        .children(dialogs(state, t))
-        .children(preview_overlay(state, t))
+        .child(if state.preview.is_alert() {
+            card.inert()
+        } else {
+            card
+        })
+        .children(if state.preview.is_alert() {
+            Some(preview_overlay(state))
+        } else {
+            dialogs(state, t)
+        })
 }
 
 fn pane_key(pane: SettingsPane) -> String {
@@ -475,60 +481,21 @@ fn dialogs(state: &State, t: Tok) -> Option<El> {
     )
 }
 
-/// The typed alert preview. The sample is held by [`crate::alerts::Preview`], which keeps no
-/// live [`State`], so its controls cannot dispatch; this sheet only adds the Done action.
-fn preview_overlay(state: &State, t: Tok) -> Option<El> {
-    if !state.preview.is_alert() {
-        return None;
-    }
-    let (width, height) = size::SETTINGS;
-    Some(
-        el().key("preview-sheet")
-            .absolute(0.0, 0.0)
-            .size(width, height)
-            .fill(rune::Color::BLACK.alpha(0.55))
-            .center()
-            .child(
-                col()
-                    .key("preview-card")
-                    .role("dialog")
-                    .label("Erinnerungsvorschau")
-                    .w(width - 72.0)
-                    .h(height - 56.0)
-                    .gap(0.0)
-                    .fill(t.panel)
-                    .radius(18.0)
-                    .border(1.0, t.border)
-                    .shadow(16.0, 42.0, Color::BLACK.alpha(0.5))
-                    .child(
-                        row()
-                            .key("preview-actions")
-                            .w_full()
-                            .padding(space::S3)
-                            .items_center()
-                            .justify_between()
-                            .child(text("Erinnerungsvorschau").font(type_::TITLE).color(t.text))
-                            .child(controls::button(
-                                t,
-                                "close-preview",
-                                "Fertig",
-                                |s: &mut State| {
-                                    s.dispatch(Action::ClosePreview);
-                                },
-                                ButtonKind::Primary,
-                            )),
-                    )
-                    .child(
-                        el().key("preview-body")
-                            .grow(1.0)
-                            .min_h(0.0)
-                            .w_full()
-                            .child(crate::alerts::preview(&crate::alerts::Preview::sample(
-                                state,
-                            ))),
-                    ),
-            ),
-    )
+fn preview_overlay(state: &State) -> El {
+    let (width, height) = rune::memo::window_size().unwrap_or(size::SETTINGS);
+    el().key("preview-sheet")
+        .transition(rune::Transition::none())
+        .absolute(0.0, 0.0)
+        .size(width, height)
+        .fill(rune::Color::BLACK.alpha(0.55))
+        .center()
+        .child(
+            crate::alerts::preview(state, (width - 32., height - 32.), "close-preview")
+                .key("preview-card")
+                .role("dialog")
+                .label("Erinnerungsvorschau")
+                .shadow(16.0, 42.0, Color::BLACK.alpha(0.5)),
+        )
 }
 
 #[cfg(test)]
@@ -820,8 +787,12 @@ mod tests {
     }
 
     #[test]
-    fn alert_preview_is_typed_inert_and_closes() {
-        let mut rt = runtime(State::default());
+    fn alert_preview_uses_the_production_shield_and_only_allows_exit() {
+        let mut state = crate::demo::state();
+        state.surface = crate::state::Surface::Settings;
+        state.events[0].title = "Private live title".into();
+        state.refresh();
+        let mut rt = Runtime::new(state, runtime_view, size::SETTINGS, Env::new(true, 1.));
         rt.update(|s, _| s.pane = SettingsPane::Alerts);
         rt.frame(0.0);
         let before = format!("{:?}", rt.state.alert);
@@ -829,6 +800,27 @@ mod tests {
         press(&mut rt, "preview-alert");
         assert_eq!(rt.state.preview, crate::state::Preview::Alert);
         assert!(rt.find("preview-banner").is_some());
+        assert_eq!(
+            rt.state.take_effects(),
+            vec![crate::state::Effect::Log("alertPreview")]
+        );
+        for key in [
+            "alert-day-panel",
+            "day-now",
+            "orbit",
+            "alert-title",
+            "alert-join",
+            "alert-snooze",
+            "alert-dismiss-hold",
+            "day-parallel-1",
+        ] {
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(key) && e.path.contains("preview-body")),
+                "production element missing: {key}"
+            );
+        }
 
         for info in rt.elements() {
             if info.path.contains("preview-body")
@@ -837,16 +829,52 @@ mod tests {
                     "button" | "switch" | "checkbox" | "radio" | "slider"
                 )
             {
-                assert_eq!(
-                    info.disabled,
-                    info.key.as_deref() != Some("preview-close"),
-                    "only the preview exit can be enabled: {:?}",
-                    info.key
-                );
+                assert!(info.inert, "active preview control: {:?}", info.key);
             }
         }
 
-        // The typed preview cannot reach real reminders, even if an alert action is dispatched.
+        let tree = rt.elements();
+        assert!(
+            tree.iter().any(|e| e.key.as_deref() == Some("alert-title")
+                && e.text.as_deref() == Some("Designrunde"))
+        );
+        assert!(
+            !tree.iter().any(|e| e.path.contains("preview-body")
+                && e.text.as_deref() == Some("Private live title"))
+        );
+        assert!(!rt.state.alert.is_empty());
+        for key in [
+            "alert-join",
+            "alert-snooze",
+            "day-parallel-1",
+            "alert-dismiss-hold",
+        ] {
+            let (x, y) = rt.find(key).unwrap();
+            assert!(x > 16. && x < 784. && y > 64. && y < 544., "{key}: {x},{y}");
+            rt.pointer_down(x, y);
+            if key == "alert-dismiss-hold" {
+                for _ in 0..195 {
+                    rt.frame(1. / 60.);
+                }
+            }
+            rt.pointer_up(x, y);
+            rt.frame(1. / 60.);
+            assert!(!rt.accessibility_action(key, rune::rune_a11y::Action::Click, None));
+            rt.update(move |_, tx| tx.focus(key, true));
+            rt.frame(0.);
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.focused && e.path.contains("preview-body"))
+            );
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(" ".into()),
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            assert_eq!(rt.state.preview, crate::state::Preview::Alert);
+            assert!(rt.state.effects.is_empty());
+        }
         rt.state.dispatch(Action::Join);
         assert_eq!(format!("{:?}", rt.state.alert), before);
         assert!(!rt.state.effects.iter().any(|effect| matches!(
@@ -856,6 +884,7 @@ mod tests {
 
         press(&mut rt, "close-preview");
         assert_eq!(rt.state.preview, crate::state::Preview::Off);
+        assert!(rt.state.effects.is_empty());
         assert!(
             !rt.state
                 .effects

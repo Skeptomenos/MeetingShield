@@ -14,16 +14,19 @@ CALENDARS = {
 
 SURFACES = {
     "agenda": [
-        ("agenda-heading", "text", None),
-        ("agenda-countdown", "text", None),
+        ("agenda-heading", "text", "Heute"),
+        ("next-detail", "text", None),
         ("next-title", "text", "Designrunde"),
-        ("next-source", "text", "studio@example.com · Team"),
+        ("next-info", "button", "Details zu Designrunde"),
         ("next-join", "button", "Beitreten"),
         ("month-toggle", "button", "Monatskalender"),
         ("month-previous", "button", "Voriger Monat"),
         ("month-today", "button", "Heute"),
         ("month-next", "button", "Nächster Monat"),
         ("open-settings", "button", "Einstellungen"),
+        ("presentation-mode", "checkbox", "Präsentationsmodus"),
+        ("new-event", "button", "Neuer Termin"),
+        ("health-toggle", "button", "Schutzdetails"),
         ("agenda-refresh", "button", "Aktualisieren"),
     ],
     "alert": [
@@ -187,7 +190,8 @@ def check_snooze(elements, button, countdown):
 
 def verify(surface, tree, size):
     width, height = size
-    design_size = {"agenda": [368, 620], "settings": [800, 560], "settings-manual": [800, 560]}.get(surface)
+    agenda = surface in ("agenda", "agenda-stale")
+    design_size = [340, 480] if agenda else {"settings": [800, 560], "settings-manual": [800, 560]}.get(surface)
     if design_size and size != design_size:
         raise ValueError(f"{surface}: expected {design_size} pt, got {size}")
     if tree["viewport"] != size or tree["scale"] != 1:
@@ -196,7 +200,13 @@ def verify(surface, tree, size):
     paths = {node["path"]: node for node in elements}
     bounds = {}
     required = {}
-    checks = SURFACES[surface]
+    checks = SURFACES["agenda" if agenda else surface]
+    if agenda:
+        warnings = [n for n in elements if n.get("key") == "status-warning"]
+        if len(warnings) != int(surface == "agenda-stale"):
+            raise ValueError(f"{surface}: unexpected month warning count: {len(warnings)}")
+        if warnings:
+            checks = checks + [("status-warning", "button", "Status und Hinweise")]
     if surface in ("settings", "settings-disclosure"):
         if any(n.get("key") in ("google-client-field", "save-client-id") for n in elements):
             raise ValueError("google-client-field and submit must start closed")
@@ -204,7 +214,7 @@ def verify(surface, tree, size):
         group, = client_groups(elements, 1)
         checks = checks + client_controls(group, 1)
     for key, role, expected in checks:
-        action = role in ("button", "tab", "switch", "textbox")
+        action = role in ("button", "tab", "switch", "textbox", "checkbox")
         field = "label" if action else "text"
         if key is None:
             matches = [node for node in elements if node.get(field) == expected and node["role"] == role]
@@ -224,12 +234,9 @@ def verify(surface, tree, size):
         value = node.get(field)
         if node["role"] != role or (role != "group" and not value) or (expected and value != expected):
             raise ValueError(f"{key}: unexpected {node['role']} {value!r}")
-        if key == "agenda-heading" and not value.startswith("Heute, "):
-            raise ValueError(f"agenda-heading: expected today's German date, got {value!r}")
-        if key in ("agenda-countdown", "alert-countdown") and value != "Jetzt":
-            prefix = "In " if key == "agenda-countdown" else ""
+        if key == "alert-countdown" and value != "Jetzt":
             minutes = r"(?:[1-9]|[1-5]\d) Min\."
-            if not re.fullmatch(prefix + rf"(?:<1 Min\.|[1-9]\d* Std\.(?:\s{minutes})?|{minutes})", value):
+            if not re.fullmatch(rf"(?:<1 Min\.|[1-9]\d* Std\.(?:\s{minutes})?|{minutes})", value):
                 raise ValueError(f"{key}: expected German hours and minutes, got {value!r}")
         if key == "compact-timer" and not value.startswith("Vollbild in "):
             raise ValueError(f"compact-timer: unexpected countdown {value!r}")
@@ -305,7 +312,35 @@ def verify(surface, tree, size):
         edges = [bounds[key][0] + bounds[key][2] for key in CALENDARS]
         if max(edges) - min(edges) > 1:
             raise ValueError("calendar switches must be right aligned")
-    if surface == "agenda":
+    if agenda:
+        if warnings:
+            if "/month-navigation/" not in warnings[0]["path"]:
+                raise ValueError("warning outside month header")
+            x, y, w, h = bounds["month-toggle"]
+            left, top, _, high = warnings[0]["rect"]
+            if not (x + w - .02 <= left <= x + w + 12 and abs(y + h / 2 - top - high / 2) <= 1):
+                raise ValueError("warning must sit beside the month")
+            if "agenda-count" in {n.get("key") for n in elements}:
+                raise ValueError("stale agenda cannot claim a complete count")
+        detail = required["next-detail"]["text"]
+        clock = r"(?:[01]\d|2[0-3]):[0-5]\d"
+        if not re.fullmatch(rf"{clock}–{clock} · in (?:<1|1|2) Min\.", detail):
+            raise ValueError(f"unexpected agenda timing: {detail}")
+        for node in elements:
+            text = node.get("text") or ""
+            if any(word in text.lower() for word in ("veraltet", "unvollständig", "nicht aktuell",
+                                                     "nicht bestätigt", "out of date", "cached meetings")):
+                raise ValueError("verbose warning on collapsed agenda")
+            if any(value in text for value in ("@", "Team", "Projekte", "Familie", "Google Meet", "Zoom")):
+                raise ValueError(f"agenda metadata visible before interaction: {text}")
+            if node.get("key") == "agenda-countdown" or (text != detail and re.search(r"\b[Ii]n .*Min\.", text)):
+                raise ValueError("duplicate agenda timing")
+        for key in ("open-settings", "presentation-mode", "health-toggle", "new-event", "agenda-refresh"):
+            path = required[key]["path"] + "/"
+            if bounds[key][1] < height - 60:
+                raise ValueError(f"{key}: outside the footer")
+            if any(n["path"].startswith(path) and n.get("text") for n in elements):
+                raise ValueError(f"{key}: expected icon only")
         x, y, w, h = bounds["next-title"]
         left, top, _, height = bounds["next-join"]
         if left < x + w - 0.02 or not top <= y + h / 2 <= top + height:
