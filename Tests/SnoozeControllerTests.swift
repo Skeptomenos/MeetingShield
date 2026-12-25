@@ -217,7 +217,7 @@ struct SnoozeControllerTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldSnoozeControllerTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldSnoozeControllerTests")
             _ = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)
             settings.update {

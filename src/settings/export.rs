@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::path::Path;
 
+use rune::tok::space;
 use rune::{AppHandle, El, FileDialogOptions, Tx, col, el, text};
 
 use super::controls::{self, Tok};
@@ -21,7 +22,7 @@ const SAVING: &str = "Bericht wird gespeichert…";
 const FAILED: &str =
     "Speichern fehlgeschlagen. Wähle einen neuen Dateinamen oder einen anderen Ordner.";
 
-pub(super) fn section(state: &State, p: Tok) -> El {
+pub(super) fn view(state: &State, p: Tok) -> El {
     let status = state.edit.diagnostic_export_status.as_deref();
     let button = el()
         .key("export-diagnostics")
@@ -34,7 +35,7 @@ pub(super) fn section(state: &State, p: Tok) -> El {
         .radius(7.)
         .hover(p.track)
         .child(
-            text("Anonymen Bericht sichern…")
+            text("Sichern…")
                 .font(rune::TextStyle::new(14., 450.))
                 .color(p.accent)
                 .a11y_hidden(),
@@ -63,17 +64,16 @@ pub(super) fn section(state: &State, p: Tok) -> El {
                     .is_ok()
             });
         });
-    let mut body = col().w_full().gap(4.).child(controls::row_with(
+    let mut body = col().w_full().child(controls::row_with(
         p,
         "diagnostic-export-row",
-        "Kalenderabgleich",
-        Some("Ohne Namen, Adressen oder Termine."),
+        "Anonymer Diagnosebericht",
         button,
     ));
     if let Some(message) = status {
-        body = body.child(controls::caption(p, "diagnostic-export-status", message));
+        body = body.child(controls::caption(p, "diagnostic-export-status", message).pb(space::S2));
     }
-    controls::section(p, "diagnostic-export", "Diagnose", [body])
+    body
 }
 
 fn request(

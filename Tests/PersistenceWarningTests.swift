@@ -307,7 +307,7 @@ struct PersistenceWarningTests {
     @Test("A denied settings write reaches the controller before any calendar refresh")
     func settingsWriteFailureReachesControllerImmediately() async throws {
         try #require(geteuid() != 0, "AnyUser write denial requires a non-root process.")
-        let fixture = try Fixture()
+        let fixture = try Fixture(domain: TestPreferences.fixedDomain("PersistenceWarningTests"))
         defer { fixture.cleanup() }
         var baseline = AppSettingsSnapshot.defaults
         baseline.defaultLeadTime = 600
@@ -356,12 +356,13 @@ struct PersistenceWarningTests {
     @MainActor
     private struct Fixture {
         let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
-        let domain = "PersistenceWarningTests.\(UUID().uuidString)"
+        let domain: String
         let directory: URL
         var stateFile: URL { directory.appending(path: "state.json") }
         var preferences: SettingsPreferences { SettingsPreferences(domainName: domain) }
 
-        init() throws {
+        init(domain: String = TestPreferences.domain("PersistenceWarningTests")) throws {
+            self.domain = domain
             directory = try TestTempDirectory.make()
         }
 

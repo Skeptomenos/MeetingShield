@@ -109,7 +109,7 @@ struct GoogleRefreshTransportLifecycleTests {
         init() throws {
             let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
             let directory = try TestTempDirectory.make()
-            let domain = "MeetingShieldGoogleTransportLifecycle.\(UUID().uuidString)"
+            let domain = TestPreferences.domain("MeetingShieldGoogleTransportLifecycle")
             let defaults = try #require(UserDefaults(suiteName: domain))
             let transport = try HeldGoogleTransport(now: now)
             let settings = AppSettingsStore(domainName: domain)

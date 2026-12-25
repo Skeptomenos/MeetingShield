@@ -347,7 +347,7 @@ struct LegacyMigrationControllerTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldLegacyMigrationTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldLegacyMigrationTests")
             _ = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)
             settings.update {

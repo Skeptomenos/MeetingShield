@@ -5,25 +5,28 @@ use rune::{El, col, text};
 
 use crate::state::{Action, BrowserKind, State};
 
-use super::controls::{self, ButtonKind, Tok, caption, card, section, switch_row};
-
-const GOOGLE_SCOPES: [&str; 2] = [
-    "https://www.googleapis.com/auth/calendar.events.readonly",
-    "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
-];
+use super::controls::{self, ButtonKind, Tok, caption, switch_row};
 
 /// The default choice in the Chrome profile picker; profiles may not reuse it as a label.
 const DEFAULT_PROFILE_LABEL: &str = "Browserstandard";
 const MISSING_PROFILE_LABEL: &str = "Nicht verfügbar";
 
-/// The Allgemein pane: every menu preference, then privacy and the one reset.
+/// The Allgemein pane: what the app does by itself, then the rare actions.
 pub(crate) fn view(state: &State, p: Tok) -> El {
+    let mut everyday = vec![startup(state, p), privat(state, p)];
+    everyday.extend(super::menu_bar::window_rows(state, p));
     controls::scroll_page([
-        super::export::section(state, p),
-        menu_preferences(state, p),
-        super::menu_bar::window(state, p),
-        privacy(p),
-        reset(p),
+        controls::group(p, "everyday", everyday),
+        controls::group(
+            p,
+            "rare",
+            [
+                notifications(state, p),
+                super::export::view(state, p),
+                reset(p),
+            ],
+        ),
+        caption(p, "privacy", "Meeting Shield liest deine Kalender nur."),
     ])
 }
 
@@ -32,37 +35,22 @@ pub(crate) fn browser(state: &State, p: Tok) -> El {
     controls::scroll_page([browser_section(state, p)])
 }
 
-fn menu_preferences(state: &State, p: Tok) -> El {
-    section(
-        p,
-        "meeting-shield",
-        "Meeting Shield",
-        [card(
-            p,
-            "meeting-shield-card",
-            [startup(state, p), privat(state, p), notifications(state, p)],
-        )],
-    )
-}
-
 fn startup(state: &State, p: Tok) -> El {
     switch_row(
         p,
         "launch-switch",
         "Beim Anmelden starten",
-        None,
         state.settings.launch_at_login,
         Action::SetLaunchAtLogin,
     )
 }
 
-/// The design's "Privat"/"Termintitel verbergen" switch is the inverse of the stored flag.
+/// The "Termintitel verbergen" switch is the inverse of the stored flag.
 fn privat(state: &State, p: Tok) -> El {
     switch_row(
         p,
         "titles-switch",
-        "Privat",
-        Some("Termintitel verbergen"),
+        "Termintitel verbergen",
         !state.settings.show_event_titles,
         |privat| Action::SetShowEventTitles(!privat),
     )
@@ -70,24 +58,25 @@ fn privat(state: &State, p: Tok) -> El {
 
 /// Only macOS can grant permission. Keep the warning visible beside the shortcut.
 fn notifications(state: &State, p: Tok) -> El {
-    let shortcut = controls::value_row(
+    let shortcut = controls::row_with(
         p,
         "notifications-row",
-        "Mitteilungen erlauben",
-        "Systemeinstellungen öffnen…",
-    )
-    .role("button")
-    .label("Mitteilungen erlauben: Systemeinstellungen öffnen")
-    .focusable(true)
-    .hover(p.track)
-    .on_press(|s: &mut State| {
-        s.dispatch(Action::OpenNotificationSettings);
-    });
+        "Mitteilungen",
+        controls::button(
+            p,
+            "notifications-open",
+            "Öffnen…",
+            crate::ui::on(Action::OpenNotificationSettings),
+            ButtonKind::Quiet,
+        )
+        .label("Mitteilungen: Systemeinstellungen öffnen"),
+    );
     match &state.warnings.notification {
         Some(warning) => col().w_full().child(shortcut).child(
             text(crate::agenda::german_status(warning))
                 .key("notifications-status")
                 .w_full()
+                .pb(space::S2)
                 .font(type_::LABEL)
                 .color(p.warning)
                 .wrap(),
@@ -139,27 +128,19 @@ fn browser_section(state: &State, p: Tok) -> El {
             options,
         ));
         if value == MISSING_PROFILE_LABEL {
-            rows.push(caption(
-                p,
-                "profile-unavailable",
-                "Wähle ein anderes Profil oder den Browserstandard. Das Profil wechselt nicht automatisch.",
-            ));
+            rows.push(
+                caption(p, "profile-unavailable", "Profil fehlt. Wähle ein anderes.").py(space::S2),
+            );
         }
     }
     rows.push(switch_row(
         p,
         "ask-on-browser-failure",
         "Bei Fehler nachfragen",
-        None,
         state.settings.ask_on_browser_failure,
         Action::SetAskOnBrowserFailure,
     ));
-    section(
-        p,
-        "opening",
-        "Links öffnen",
-        [card(p, "browser-card", rows)],
-    )
+    controls::group(p, "browser-group", rows)
 }
 
 /// Chrome profiles as `(id, label)`. Labels are unique and never a raw filesystem path.
@@ -207,86 +188,19 @@ fn browser_name(browser: BrowserKind) -> &'static str {
     }
 }
 
-fn privacy(p: Tok) -> El {
-    let mut body = col()
-        .key("privacy-body")
-        .w_full()
-        .px(space::S3)
-        .py(space::S2)
-        .gap(space::S2);
-    for (index, line) in [
-        "Nur Lesezugriff auf Kalender. Meeting Shield erstellt, ändert oder löscht keine Termine.",
-        "Der macOS-Schlüsselbund speichert die Google-Zugangsdaten pro Client. Kalenderdaten bleiben auf diesem Mac.",
-        "Termintitel, Beschreibungen, Teilnehmer und Links werden standardmäßig nicht protokolliert.",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        body = body.child(
-            text(line)
-                .key(format!("privacy-{index}"))
-                .font(type_::BODY)
-                .color(p.text)
-                .wrap(),
-        );
-    }
-    body = body.child(
-        text("Angefragte Google-Berechtigungen")
-            .key("scopes-label")
-            .font(type_::LABEL)
-            .color(p.text2),
-    );
-    for scope in GOOGLE_SCOPES {
-        body = body.child(
-            text(scope)
-                .key(format!("scope-{scope}"))
-                .font(type_::LABEL)
-                .color(p.text2)
-                .wrap(),
-        );
-    }
-    section(
-        p,
-        "privacy",
-        "Datenschutz",
-        [card(p, "privacy-card", [body])],
-    )
-}
-
+/// Resetting asks first: the press overwrites every preference and calendar filter.
 fn reset(p: Tok) -> El {
-    section(
+    controls::row_with(
         p,
-        "reset",
-        "Zurücksetzen",
-        [card(
+        "reset-row",
+        "Einstellungen",
+        controls::button(
             p,
-            "reset-card",
-            [col()
-                .key("reset-body")
-                .w_full()
-                .px(space::S3)
-                .py(space::S2)
-                .gap(space::S2)
-                .child(
-                    text("Auf Standard zurücksetzen")
-                        .font(type_::BODY)
-                        .color(p.text),
-                )
-                .child(caption(
-                    p,
-                    "reset-hint",
-                    "Ersetzt jede globale Einstellung und jeden Kalenderfilter. Konten und ihre Kalender bleiben verbunden. Dies ist kein erneuter Speicherversuch.",
-                ))
-                .child(controls::button(
-                    p,
-                    "restore-defaults",
-                    "Auf Standard zurücksetzen",
-                    |s: &mut State| {
-                        s.dispatch(Action::RestoreDefaults);
-                    },
-                    ButtonKind::Destructive,
-                ))],
-        )],
+            "restore-defaults",
+            "Zurücksetzen…",
+            State::ask_to_restore_defaults,
+            ButtonKind::Quiet,
+        ),
     )
 }
 
@@ -338,11 +252,9 @@ mod tests {
         rt.frame(0.0);
         let texts = texts(&rt);
         for needle in [
-            "Meeting Shield",
             "Beim Anmelden starten",
-            "Privat",
             "Termintitel verbergen",
-            "Mitteilungen erlauben",
+            "Mitteilungen",
         ] {
             assert!(
                 texts.iter().any(|text| text.contains(needle)),
@@ -370,7 +282,7 @@ mod tests {
         press(&mut rt, "titles-switch");
         assert_eq!(
             rt.state.settings.show_event_titles, !titles,
-            "Privat stores the inverse of Show event titles"
+            "Hiding titles stores the inverse of Show event titles"
         );
     }
 
@@ -427,7 +339,11 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert!(texts().iter().any(|s| s == "Nicht verfügbar"));
-            assert!(texts().iter().any(|s| s == "Wähle ein anderes Profil oder den Browserstandard. Das Profil wechselt nicht automatisch."));
+            assert!(
+                texts()
+                    .iter()
+                    .any(|s| s == "Profil fehlt. Wähle ein anderes.")
+            );
             press(&mut rt, "browser-profile-picker");
             rt.resolve_popup(None).unwrap();
             rt.frame(0.);

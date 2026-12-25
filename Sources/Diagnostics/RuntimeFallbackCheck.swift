@@ -68,7 +68,8 @@ final class RuntimeFallbackCheck {
         defer { NSEvent.removeMonitor(monitor) }
         try requireInputIsolation()
         let root = FileManager.default.homeDirectoryForCurrentUser
-        let domain = "com.skeptomenos.meetingshield.runtime.\(UUID().uuidString)"
+        // A path keeps the settings file in the isolated home; a plain name lands in the real one.
+        let domain = root.appending(path: "meeting-shield-runtime-settings.\(UUID().uuidString)").path(percentEncoded: false)
         defaultsDomain = domain
         guard UserDefaults(suiteName: domain) != nil else { throw Failure(code: "settings_unavailable") }
         let settings = AppSettingsStore(domainName: domain)

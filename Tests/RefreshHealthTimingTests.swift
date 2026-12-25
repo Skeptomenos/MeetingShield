@@ -139,7 +139,7 @@ struct RefreshHealthTimingTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldRefreshHealthTimingTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldRefreshHealthTimingTests")
             clock = AdvancingTestClock(Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down)))
             _ = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)

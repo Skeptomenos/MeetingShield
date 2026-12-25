@@ -577,6 +577,46 @@ fn compact_agenda_stale_data_keeps_both_reminders_and_hides_warning_copy() {
 }
 
 #[test]
+fn expanded_agenda_warning_keeps_both_remedies_and_join_in_view() {
+    let mut state = demo::stale_agenda();
+    state.warnings.status = Some(
+        "2 calendar accounts could not be refreshed. Saved meetings are shown where available."
+            .into(),
+    );
+    state.warnings.notification =
+        Some("Notifications are turned off for Meeting Shield in System Settings.".into());
+    let mut rt = Runtime::new(state, ui::app_view, (340., 480.), Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("status-details").is_none());
+    rt.click("status-warning");
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    assert!(rt.find("status-details").is_some());
+    assert_eq!(hero_title(&rt), "Designrunde");
+    let elements = rt.elements();
+    for key in [
+        "next-title",
+        "next-detail",
+        "next-join",
+        "status-error-settings",
+        "status-notification-settings",
+    ] {
+        let node = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert!(node.rect[2] > 0. && node.rect[3] > 0.);
+        assert_eq!(node.visible, node.rect, "{key} is clipped");
+        if !matches!(key, "next-title" | "next-detail") {
+            assert_eq!(node.role, "button");
+            assert!(node.focusable && !node.disabled && !node.inert, "{key}");
+        }
+    }
+    assert!(rt.state.effects.is_empty());
+}
+
+#[test]
 fn compact_agenda_footer_icons_explain_their_actions_on_hover() {
     let mut rt = runtime(Surface::Agenda, true);
     rt.frame(0.);

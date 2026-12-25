@@ -595,7 +595,6 @@ fn gated_actions(state: &State) -> Vec<Action> {
             calendar,
             selected: false,
         },
-        Action::PreviewMenu,
         Action::RetryPersistence,
         // Re-opening a preview is not its exit either.
         Action::PreviewAlert,

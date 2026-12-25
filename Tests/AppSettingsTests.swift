@@ -315,7 +315,7 @@ struct AppSettingsTests {
     @Test("Explicit none persists across reconstruction of the real settings store")
     @MainActor
     func explicitNoneSurvivesSettingsStoreReconstruction() throws {
-        let domain = "meeting-shield-p02-settings-\(UUID().uuidString)"
+        let domain = TestPreferences.domain("meeting-shield-p02-settings")
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let primary = calendar("primary")

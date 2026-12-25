@@ -92,7 +92,7 @@ struct GoogleCredentialInventoryIntegrationTests {
         fixture.expectRequests(.memoryFailure, freshName: nil)
         fixture.expectCredentialPreservation(keychain, original: originalCredentials)
 
-        let reloadedSettings = AppSettingsStore(domainName: fixture.marker)
+        let reloadedSettings = AppSettingsStore(domainName: fixture.domain)
         #expect(reloadedSettings.snapshot == savedSettings)
         fixture.requests.move(to: .restartFailure, at: explicitSelection ? 301 : 180)
         let restarted = fixture.makeCoordinator(client: fixture.makeClient(keychain), settings: reloadedSettings)
@@ -199,6 +199,7 @@ struct GoogleCredentialInventoryIntegrationTests {
     @MainActor
     private final class Fixture {
         let marker = "p14-inventory-integration-\(UUID().uuidString)"
+        let domain = TestPreferences.domain("p14-inventory-integration")
         let requests = Requests()
         let directory: URL
         let defaults: UserDefaults
@@ -209,9 +210,9 @@ struct GoogleCredentialInventoryIntegrationTests {
 
         init(explicitSelection: Bool) throws {
             directory = try TestTempDirectory.make()
-            defaults = try #require(UserDefaults(suiteName: marker))
-            defaults.removePersistentDomain(forName: marker)
-            settings = AppSettingsStore(domainName: marker)
+            defaults = try #require(UserDefaults(suiteName: domain))
+            defaults.removePersistentDomain(forName: domain)
+            settings = AppSettingsStore(domainName: domain)
             cache = EventCacheStore(fileURL: directory.appending(path: "event-cache.json"))
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [StubURLProtocol.self]
@@ -331,7 +332,7 @@ struct GoogleCredentialInventoryIntegrationTests {
 
         func cleanup() {
             session.invalidateAndCancel()
-            defaults.removePersistentDomain(forName: marker)
+            defaults.removePersistentDomain(forName: domain)
             try? FileManager.default.removeItem(at: directory)
         }
 

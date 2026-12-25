@@ -4,27 +4,27 @@ Meeting Shield is a native macOS app that connects to Google Calendar and shows 
 
 ## Rune on macOS
 
-The Rust/Rune rewrite is in progress. Swift remains the reference. For a synthetic preview, run `cargo run --locked -- --demo`. No Google setup is needed. See [isolated verification](docs/QUALITY.md#rune-verification) for repeatable checks.
+Releases from 0.2 on are the Rust/Rune app. Swift remains the reference. For a synthetic preview, run `cargo run --locked -- --demo`. No Google setup is needed. See [isolated verification](docs/QUALITY.md#rune-verification) for repeatable checks.
 
 At login, Rune stays in the menu bar. If the menu bar item cannot start, Settings opens instead. Open the running app again in Finder to bring Settings forward. Closing the window also exits alert preview.
 
-For a local diagnostic report, open the agenda’s status panel and choose **Diagnoseexport …**. This opens **Allgemein**. Choose **Anonymen Bericht sichern…** and select a destination to save the report. Nothing is sent automatically.
+For a local diagnostic report, open **Einstellungen → Allgemein** and choose **Anonymer Diagnosebericht → Sichern…**. Nothing is sent automatically. When something is wrong, the agenda’s status panel also links there with **Diagnoseexport …**.
 
 ### Connect Google Calendar in Rune
 
 `cargo run --locked` starts the production runtime. It can access local state, Keychain and Google services. Use this path only for an intentional live connection.
 
 1. Use a Google Cloud project with the Calendar API enabled and a **Desktop app** OAuth client. In Testing mode, allow the intended test account.
-2. Download the **Desktop app** client JSON from Google Cloud. Keep it outside the repository. In **Google-Konten → JSON hinzufügen**, select the local file (up to 64 KiB).
-3. Choose **+ Konto** on the intended client, complete browser consent for read-only access and select calendars. Repeat for each additional account.
+2. Download the **Desktop app** client JSON from Google Cloud. Keep it outside the repository. In **Kalender → Hinzufügen → JSON-Datei wählen…**, select the local file (up to 64 KiB).
+3. Choose **Verbinden** on the new client, complete browser consent for read-only access and select calendars. For another account, choose **Hinzufügen → Verbinden**.
 
-Rune reads the JSON locally and stores the desktop secret in macOS Keychain for that client. You can restart without importing it again. For an older client missing its secret, choose **JSON erneuern** once with the matching file. If Keychain refuses a replacement, the previous configuration stays active.
+Rune reads the JSON locally and stores the desktop secret in macOS Keychain for that client. You can restart without importing it again. For an older client missing its secret, choose **JSON erneuern** beside the problem or in the account options once with the matching file. If Keychain refuses a replacement, the previous configuration stays active.
 
-In **Google-Konten**, check **Zuletzt erfolgreich** for each account. **Noch nie** means there is no recorded success. A failed refresh shows the cause and next step. If Keychain refuses deletion after client removal, restore Keychain access. Rune retries after restart and waits for cleanup before reusing that client ID.
+In **Kalender**, open an account to see **Zuletzt aktualisiert**. **Noch nie aktualisiert** means there is no recorded success. A failed refresh shows the problem and, where one helps, a button that fixes it. HTTP and OAuth details are in the log and the diagnostic export. If Keychain refuses deletion after client removal, restore Keychain access. Rune retries after restart and waits for cleanup before reusing that client ID.
 
-For ID-only setup, expand **Client-ID eingeben** and add the public ID. A blank entry leaves saved clients unchanged. Never paste the secret into this field. See [Rune configuration](docs/TECH.md#google-desktop-clients) for the optional paired environment settings.
+For ID-only setup, choose **Hinzufügen** and enter the public ID. A blank entry leaves saved clients unchanged. Never paste the secret into this field. See [Rune configuration](docs/TECH.md#google-desktop-clients) for the optional paired environment settings.
 
-Reconnect each Swift account in Rune. The apps use separate Keychain services. Live Google sign-in and sync, notification delivery and multi-display alerts still need verification. Keep using the reference app for meetings you rely on.
+Reconnect each Swift account in Rune. The apps use separate Keychain services. Google sign-in and sync are confirmed live with two accounts on one Mac. Notification delivery, multi-display alerts and joining a real meeting still need live verification, so keep a second reminder for meetings you rely on.
 
 ## Product Direction
 
@@ -87,7 +87,7 @@ The app now has a SwiftPM-first native macOS implementation:
 
 - Menu bar app shell with cached agenda, next-meeting title/countdown, Presentation mode toggle, settings, Google reconnect, and new-event action.
 - Full-screen AppKit alert windows on every connected display, with SwiftUI Join/Open, Snooze, overlap controls, keyboard shortcuts, stale-cache warning, and long-press dismiss.
-- Slim fallback alert after Join/Open with Open Again, Dismiss, and browser/profile fallback warnings.
+- No banner after a clean Join/Open. A slim fallback alert appears only when the meeting opened with a browser or profile warning.
 - Deterministic link extraction for Google Meet, Zoom, Teams, Webex, and common conferencing links.
 - Default eligibility filters from the product spec, plus top-to-bottom AND-only rules.
 - Per-occurrence snooze/dismiss state with material-change fingerprints.

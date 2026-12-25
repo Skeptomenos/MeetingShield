@@ -1,7 +1,6 @@
 //! Alerts pane: when a meeting warns, and what it does — in the Orbit column.
 //!
-//! Two flat groups under their own headings: "Zeitpunkt" (lead time, snooze) and "Hinweise"
-//! (sound, its repeat, presentation mode, the wake grace). Durations are native pickers over the
+//! Two groups without headings: when (lead time, snooze) and how (sound, its repeat, presentation mode, the wake grace). Durations are native pickers over the
 //! whole range the app schedules, so no chosen time is lost; the booleans stay one-press rows.
 //! Every control dispatches one [`Action`].
 //!
@@ -13,13 +12,13 @@ use rune::{El, col, text};
 
 use crate::state::{Action, DURATION_STEP, LEAD_RANGE, SNOOZE_RANGE, State};
 
-use super::controls::{Tok, card, picker, scroll_page, section, switch_row};
+use super::controls::{Tok, group, picker, scroll_page, switch_row};
 
 pub(crate) fn view(state: &State, p: Tok) -> El {
-    let mut pane = col().key("alerts-pane").w_full().gap(space::S6);
+    let mut pane = col().key("alerts-pane").w_full().gap(space::S3);
     if let Some(warning) = &state.warnings.notification {
         pane = pane.child(
-            text(warning.clone())
+            text(crate::agenda::german_status(warning))
                 .key("notification-warning")
                 .font(type_::BODY)
                 .color(p.accent)
@@ -40,24 +39,19 @@ fn timing(state: &State, p: Tok) -> El {
         state.settings.default_snooze,
         Action::SetSnooze,
     );
-    section(
+    group(
         p,
         "timing",
-        "Zeitpunkt",
-        [card(
-            p,
-            "timing-card",
-            [
-                picker(p, "lead-picker", "Vorlauf", &lead_value, lead_options),
-                picker(
-                    p,
-                    "snooze-picker",
-                    "Aufschub",
-                    &snooze_value,
-                    snooze_options,
-                ),
-            ],
-        )],
+        [
+            picker(p, "lead-picker", "Vorlauf", &lead_value, lead_options),
+            picker(
+                p,
+                "snooze-picker",
+                "Aufschub",
+                &snooze_value,
+                snooze_options,
+            ),
+        ],
     )
 }
 
@@ -113,7 +107,6 @@ fn hints(state: &State, p: Tok) -> El {
         p,
         "presentation-switch",
         "Präsentationsmodus",
-        None,
         state.settings.presentation_default,
         Action::SetPresentationDefault,
     ));
@@ -121,11 +114,10 @@ fn hints(state: &State, p: Tok) -> El {
         p,
         "wake-switch",
         "Nach dem Aufwachen",
-        None,
         state.settings.wake_grace,
         Action::SetWakeGrace,
     ));
-    section(p, "hints", "Hinweise", [card(p, "hints-card", rows)])
+    group(p, "hints", rows)
 }
 
 /// A duration as the picker says it: "30 Sekunden", "1 Minute", "2 Minuten", "2 min 30 s".
@@ -213,10 +205,6 @@ mod tests {
 
     fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {
         info(rt, key).rect
-    }
-
-    fn text_of(rt: &Runtime<State>, key: &str) -> Option<String> {
-        info(rt, key).text
     }
 
     fn role_of(rt: &Runtime<State>, key: &str) -> &'static str {
@@ -312,18 +300,9 @@ mod tests {
     }
 
     #[test]
-    fn the_sections_read_zeitpunkt_then_hinweise() {
+    fn the_rows_read_when_before_how() {
         let mut rt = runtime(State::default());
         rt.frame(0.0);
-
-        assert_eq!(
-            text_of(&rt, "section-timing-title").as_deref(),
-            Some("Zeitpunkt")
-        );
-        assert_eq!(
-            text_of(&rt, "section-hints-title").as_deref(),
-            Some("Hinweise")
-        );
 
         let lead = rect_of(&rt, "lead-picker");
         assert_eq!(role_of(&rt, "lead-picker"), "combobox");
@@ -544,7 +523,7 @@ mod tests {
             "the banner scrolls with the pane, never clipped by the page"
         );
         assert!(
-            warning.rect[1] < rect_of(&rt, "section-timing")[1],
+            warning.rect[1] < rect_of(&rt, "timing")[1],
             "the warning leads the groups"
         );
         assert!(

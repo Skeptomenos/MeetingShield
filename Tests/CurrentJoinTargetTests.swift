@@ -179,7 +179,7 @@ struct CurrentJoinTargetTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldCurrentJoinTargetTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldCurrentJoinTargetTests")
             _ = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)
             settings.update {

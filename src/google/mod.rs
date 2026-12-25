@@ -32,6 +32,8 @@ mod oauth;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::expired_google;
 
 use shield_engine::sync::{Account, Failure, Request, Transport, google};
 use std::collections::{BTreeMap, BTreeSet};
@@ -307,7 +309,7 @@ trait Store: Send + Sync {
 }
 trait Api: Send + Sync {
     fn exchange(&self, config: &Config, grant: oauth::Grant) -> Result<Issued, Error>;
-    fn refresh(&self, config: &Config, refresh: &str) -> Result<Issued, Error>;
+    fn refresh(&self, config: &Config, refresh: &str) -> Result<Issued, Failure>;
     fn get(&self, access: &str, url: &Url) -> Result<String, ReadError>;
 }
 
@@ -333,13 +335,34 @@ fn now() -> i64 {
 }
 
 impl Issued {
-    fn token(
+    /// The authorization request sends exactly `oauth::SCOPES`. An omitted
+    /// exchange scope confirms that request, independent of any previous grant.
+    fn exchanged(
         self,
         account: Account,
         previous: Option<&Token>,
         received: i64,
     ) -> Result<Token, Error> {
-        let scope = self.scope.unwrap_or_else(|| oauth::SCOPES.join(" "));
+        let fallback = previous.filter(|token| check_scope(&token.scope).is_ok());
+        self.token(account, fallback, received, || oauth::SCOPES.join(" "))
+    }
+
+    /// Refresh sends no scope. Only the verified grant can supply an omission.
+    fn refreshed(self, previous: &Token, received: i64) -> Result<Token, Error> {
+        check_scope(&previous.scope)?;
+        self.token(previous.account.clone(), Some(previous), received, || {
+            previous.scope.clone()
+        })
+    }
+
+    fn token(
+        self,
+        account: Account,
+        previous: Option<&Token>,
+        received: i64,
+        omitted_scope: impl FnOnce() -> String,
+    ) -> Result<Token, Error> {
+        let scope = self.scope.unwrap_or_else(omitted_scope);
         check_scope(&scope)?;
         let refresh = self
             .refresh
@@ -538,7 +561,10 @@ impl Google {
         let mut state = self.state()?;
         state.verify(&id, revisions.get(&id).copied().unwrap_or_default())?;
         let mut inventory = self.0.store.load()?;
-        let token = issued.token(account.clone(), inventory.get(&id), received)?;
+        let previous = inventory
+            .get(&id)
+            .filter(|_| !state.reconnect.contains(&id));
+        let token = issued.exchanged(account.clone(), previous, received)?;
         // One identity has one owner, decided before the durable commit: a concurrent
         // sign-in through another client is refused here and writes nothing, so it cannot
         // replace this binding or copy its credentials.
@@ -601,18 +627,24 @@ impl Google {
         Ok((account, issued, received))
     }
 
-    fn access(&self, id: &str, rejected: Option<(&str, u64)>) -> Result<(String, u64), Error> {
+    fn access(&self, id: &str, rejected: Option<(&str, u64)>) -> Result<(String, u64), Failure> {
         // A second caller rechecks the persisted token after the first refresh.
-        let _refresh = self.0.refresh.lock().map_err(|_| Error::Busy)?;
+        let _refresh = self.0.refresh.lock().map_err(|_| Failure::Unavailable)?;
         let (old, revision) = {
-            let mut state = self.state()?;
+            let mut state = self.state().map_err(access_failure)?;
             if let Some((_, revision)) = rejected {
-                state.verify(id, revision)?
+                state.verify(id, revision).map_err(access_failure)?
             }
-            let token = self.0.store.load()?.remove(id).ok_or(Error::Reconnect)?;
+            let token = self
+                .0
+                .store
+                .load()
+                .map_err(access_failure)?
+                .remove(id)
+                .ok_or(Failure::Reconnect)?;
             if state.reconnect.contains(id) || check_scope(&token.scope).is_err() {
                 state.reconnect.insert(id.into());
-                return Err(Error::Reconnect);
+                return Err(Failure::Reconnect);
             }
             (token, state.revision(id))
         };
@@ -623,20 +655,20 @@ impl Google {
             .0
             .api
             .refresh(&self.0.config, &old.refresh)
-            .and_then(|issued| issued.token(old.account.clone(), Some(&old), now()));
-        let mut state = self.state()?;
-        state.verify(id, revision)?;
-        if matches!(result, Err(Error::Reconnect | Error::Denied)) {
+            .and_then(|issued| issued.refreshed(&old, now()).map_err(access_failure));
+        let mut state = self.state().map_err(access_failure)?;
+        state.verify(id, revision).map_err(access_failure)?;
+        if matches!(result, Err(Failure::Reconnect)) {
             state.reconnect.insert(id.into());
         }
         let token = result?;
         let access = token.access.clone();
-        let mut inventory = self.0.store.load()?;
+        let mut inventory = self.0.store.load().map_err(access_failure)?;
         if !inventory.contains_key(id) {
-            return Err(Error::Cancelled);
+            return Err(Failure::Unavailable);
         }
         inventory.insert(id.into(), token);
-        self.0.store.save(&inventory)?;
+        self.0.store.save(&inventory).map_err(access_failure)?;
         Ok((access, revision))
     }
 }
@@ -736,7 +768,7 @@ impl Transport for Google {
         if !self.serves(id) {
             return Err(Failure::Unavailable);
         }
-        let (mut access, revision) = self.access(id, None).map_err(access_failure)?;
+        let (mut access, revision) = self.access(id, None)?;
         for attempt in 0..2 {
             let result = self.0.api.get(&access, &req.url);
             {
@@ -752,10 +784,7 @@ impl Transport for Google {
                     Err(ReadError::Unauthorized) => {}
                 }
             }
-            access = self
-                .access(id, Some((&access, revision)))
-                .map_err(access_failure)?
-                .0;
+            access = self.access(id, Some((&access, revision)))?.0;
         }
         Err(Failure::Unavailable)
     }

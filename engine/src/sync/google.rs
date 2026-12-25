@@ -82,7 +82,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use url::Url;
 
-use super::{Account, Failure, Window};
+use super::{Account, CalendarFailure, Failure, Window};
 use crate::calendar::CalendarError;
 pub use crate::calendar::{GoogleCalendarSummary, NormalizedEvent};
 
@@ -123,7 +123,7 @@ pub trait Transport {
 ///
 /// Calendar ids are scoped `<account>::<calendar>`, so the same Google calendar
 /// in two accounts cannot collide. An empty account id is
-/// [`Failure::InvalidResponse`], because scoping would silently produce ids that
+/// [`CalendarFailure::Identity`], because scoping would silently produce ids that
 /// collide across accounts.
 ///
 /// An empty [`Account::display_name`] falls back to the identity in the payload,
@@ -133,7 +133,7 @@ pub fn calendars(
     account: &Account,
 ) -> Result<Vec<GoogleCalendarSummary>, Failure> {
     if account.id.is_empty() {
-        return Err(Failure::InvalidResponse);
+        return Err(data(false, CalendarFailure::Identity));
     }
     let display_name = (!account.display_name.is_empty()).then_some(account.display_name.as_str());
     let mut seen_items = BTreeMap::new();
@@ -141,20 +141,21 @@ pub fn calendars(
         transport,
         &account.id,
         calendar_list_url(None)?,
+        false,
         |token| calendar_list_url(Some(token)),
         &mut seen_items,
     )?;
     let body = merged_page(&items);
     crate::calendar::parse_calendar_list(&body, Some(&account.id), display_name)
         .map(|page| page.calendars)
-        .map_err(failure_from_calendar)
+        .map_err(|_| data(false, CalendarFailure::Fields))
 }
 
 /// Every event of one calendar inside `window`.
 ///
 /// A window that does not advance fails with [`Failure::InvalidWindow`] before
 /// any request. A calendar without an account or source id fails with
-/// [`Failure::InvalidResponse`], because the request path would be ambiguous.
+/// [`CalendarFailure::Identity`], because the request path would be ambiguous.
 ///
 /// Google does the window and ordering work: `timeMin`, `timeMax` and
 /// `orderBy=startTime` are in the query, so this returns the events Google sent,
@@ -169,7 +170,7 @@ pub fn events(
         return Err(Failure::InvalidWindow);
     }
     if calendar.account.is_empty() || calendar.source_calendar_id.is_empty() {
-        return Err(Failure::InvalidResponse);
+        return Err(data(true, CalendarFailure::Identity));
     }
     let source_id = calendar.source_calendar_id.as_str();
     let mut seen_items = BTreeMap::new();
@@ -177,13 +178,22 @@ pub fn events(
         transport,
         &calendar.account,
         events_url(source_id, window, None)?,
+        true,
         |token| events_url(source_id, window, Some(token)),
         &mut seen_items,
     )?;
     let body = merged_page(&items);
     crate::calendar::parse_events(&body, &calendar.account, &calendar.id)
         .map(|page| page.events)
-        .map_err(failure_from_calendar)
+        .map_err(|error| {
+            data(
+                true,
+                match error {
+                    CalendarError::Decode(_) => CalendarFailure::Fields,
+                    CalendarError::InvalidResponse => CalendarFailure::Date,
+                },
+            )
+        })
 }
 
 /// The API root both endpoints hang off.
@@ -253,25 +263,35 @@ fn iso8601(seconds: i64) -> Result<String, Failure> {
 #[derive(Deserialize)]
 struct Page {
     items: Vec<Value>,
-    #[serde(rename = "nextPageToken", default)]
+    #[serde(default, deserialize_with = "present_string")]
+    kind: Option<String>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "nextPageToken", default, deserialize_with = "present_string")]
     next_page_token: Option<String>,
+}
+
+// Missing metadata is optional. A null cursor cannot certify the last page.
+fn present_string<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 /// Keep the first copy of every id and reject a conflicting repeat.
 ///
 /// An item without a non-empty string `id` cannot be identified, so it is an
-/// [`Failure::InvalidResponse`] rather than a dropped row.
+/// [`CalendarFailure::Identity`] rather than a dropped row.
 fn take_unique(
     items: Vec<Value>,
     seen: &mut BTreeMap<String, Value>,
+    events: bool,
 ) -> Result<Vec<Value>, Failure> {
     let mut unique = Vec::with_capacity(items.len());
     for item in items {
         let Some(Value::String(id)) = item.get("id") else {
-            return Err(Failure::InvalidResponse);
+            return Err(data(events, CalendarFailure::Identity));
         };
-        if id.is_empty() {
-            return Err(Failure::InvalidResponse);
+        if id.trim().is_empty() {
+            return Err(data(events, CalendarFailure::Identity));
         }
         match seen.get(id) {
             Some(previous) if previous == &item => continue,
@@ -301,6 +321,7 @@ fn read_pages(
     transport: &mut dyn Transport,
     account: &str,
     first: Url,
+    events: bool,
     next: impl Fn(&str) -> Result<Url, Failure>,
     seen_items: &mut BTreeMap<String, Value>,
 ) -> Result<Vec<Value>, Failure> {
@@ -317,24 +338,35 @@ fn read_pages(
             url,
         };
         let body = transport.get(&request)?;
-        let page = serde_json::from_str::<Page>(&body).map_err(|_| Failure::InvalidResponse)?;
-        unique.extend(take_unique(page.items, seen_items)?);
+        // Serde also accepts positional arrays for structs. Only an object from the
+        // requested endpoint may certify an empty calendar window.
+        if !body.trim_start().starts_with('{') {
+            return Err(data(events, CalendarFailure::Page));
+        }
+        let page =
+            serde_json::from_str::<Page>(&body).map_err(|_| data(events, CalendarFailure::Page))?;
+        let expected = if events {
+            "calendar#events"
+        } else {
+            "calendar#calendarList"
+        };
+        if page.error.is_some() || page.kind.as_deref().is_some_and(|kind| kind != expected) {
+            return Err(data(events, CalendarFailure::Page));
+        }
+        unique.extend(take_unique(page.items, seen_items, events)?);
         pages += 1;
         let Some(token) = page.next_page_token else {
             return Ok(unique);
         };
-        if token.is_empty() || !seen_tokens.insert(token.clone()) {
+        if token.trim().is_empty() || !seen_tokens.insert(token.clone()) {
             return Err(Failure::Pagination);
         }
         url = next(&token)?;
     }
 }
 
-/// A payload the strict mapper rejected is an invalid response.
-fn failure_from_calendar(error: CalendarError) -> Failure {
-    match error {
-        CalendarError::Decode(_) | CalendarError::InvalidResponse => Failure::InvalidResponse,
-    }
+fn data(events: bool, reason: CalendarFailure) -> Failure {
+    Failure::CalendarData { events, reason }
 }
 
 #[cfg(test)]
@@ -594,12 +626,44 @@ mod tests {
     }
 
     #[test]
+    fn refresh_distinguishes_page_identity_and_date_failures() {
+        let mut transport = Scripted::new(vec![
+            ok(r#"{"kind":"calendar#calendarList","items":[{"summary":"Untitled"}]}"#),
+            ok(
+                r#"{"kind":"calendar#events","items":[{"id":"abc123","start":{"date":"2026-02-30"},"end":{"date":"2026-03-01"}}]}"#,
+            ),
+            ok(r#"{"kind":"calendar#events","items":null}"#),
+        ]);
+        assert_eq!(
+            calendars(&mut transport, &account()),
+            Err(Failure::CalendarData {
+                events: false,
+                reason: CalendarFailure::Identity
+            })
+        );
+        assert_eq!(
+            events(&mut transport, &calendar(), window()),
+            Err(Failure::CalendarData {
+                events: true,
+                reason: CalendarFailure::Date
+            })
+        );
+        assert_eq!(
+            events(&mut transport, &calendar(), window()),
+            Err(Failure::CalendarData {
+                events: true,
+                reason: CalendarFailure::Page
+            })
+        );
+    }
+
+    #[test]
     fn calendar_list_invalid_json_is_an_invalid_response() {
         let mut transport = Scripted::new(vec![ok("not json")]);
 
         assert_eq!(
             calendars(&mut transport, &account()),
-            Err(Failure::InvalidResponse)
+            Err(data(false, CalendarFailure::Page))
         );
     }
 
@@ -609,8 +673,51 @@ mod tests {
 
         assert_eq!(
             calendars(&mut transport, &account()),
-            Err(Failure::InvalidResponse)
+            Err(data(false, CalendarFailure::Page))
         );
+    }
+
+    #[test]
+    fn synthetic_calendar_and_event_pages_preserve_scoped_ids_and_zoned_time() {
+        let mut transport = Scripted::new(vec![
+            ok(r#"{"kind":"calendar#calendarList","items":[
+                {"id":"de.german#holiday@group.v.calendar.google.com","accessRole":"reader","selected":true}
+            ]}"#),
+            ok(r#"{"kind":"calendar#events","items":[
+                {"id":"abc123_20261222T090000Z","status":"confirmed",
+                 "start":{"dateTime":"2026-12-22T10:00:00","timeZone":"Europe/Berlin"},
+                 "end":{"dateTime":"2026-12-22T10:30:00","timeZone":"Europe/Berlin"}}
+            ]}"#),
+        ]);
+        let list = calendars(&mut transport, &account()).unwrap();
+        assert_eq!(list[0].display_name, "Kalender");
+        let rows = events(&mut transport, &list[0], window()).unwrap();
+        assert_eq!(rows[0].id, "abc123_20261222T090000Z");
+        assert_eq!(rows[0].calendar, list[0].id);
+        assert_eq!(rows[0].start, 1_797_930_000); // 09:00 UTC
+        assert_eq!(rows[0].end - rows[0].start, 1800);
+        assert!(transport.urls()[1].path().contains("german%23holiday"));
+    }
+
+    #[test]
+    fn malformed_empty_event_pages_are_not_coverage() {
+        for body in [
+            r#"{"kind":"calendar#events"}"#,
+            r#"{"kind":"calendar#events","items":null}"#,
+            r#"{"kind":"calendar#calendarList","items":[]}"#,
+            r#"{"error":{"code":403},"items":[]}"#,
+            r#"{"items":[],"nextPageToken":null}"#,
+            r#"{"items":[],"kind":null}"#,
+            r#"[[],null]"#,
+        ] {
+            let mut transport = Scripted::new(vec![ok(body)]);
+            assert_eq!(
+                events(&mut transport, &calendar(), window()),
+                Err(data(true, CalendarFailure::Page))
+            );
+        }
+        let mut transport = Scripted::new(vec![ok(r#"{"kind":"calendar#events","items":[]}"#)]);
+        assert_eq!(events(&mut transport, &calendar(), window()), Ok(vec![]));
     }
 
     #[test]
@@ -619,12 +726,12 @@ mod tests {
             let mut transport = Scripted::new(vec![ok(body)]);
             assert_eq!(
                 calendars(&mut transport, &account()),
-                Err(Failure::InvalidResponse)
+                Err(data(false, CalendarFailure::Page))
             );
             let mut transport = Scripted::new(vec![ok(body)]);
             assert_eq!(
                 events(&mut transport, &calendar(), window()),
-                Err(Failure::InvalidResponse)
+                Err(data(true, CalendarFailure::Page))
             );
         }
     }
@@ -635,7 +742,7 @@ mod tests {
 
         assert_eq!(
             calendars(&mut transport, &account()),
-            Err(Failure::InvalidResponse)
+            Err(data(false, CalendarFailure::Identity))
         );
     }
 
@@ -652,7 +759,7 @@ mod tests {
 
         assert_eq!(
             calendars(&mut transport, &blank),
-            Err(Failure::InvalidResponse)
+            Err(data(false, CalendarFailure::Identity))
         );
         assert!(transport.requests().is_empty());
     }
@@ -874,7 +981,7 @@ mod tests {
 
         assert_eq!(
             events(&mut transport, &calendar(), window()),
-            Err(Failure::InvalidResponse)
+            Err(data(true, CalendarFailure::Date))
         );
     }
 
@@ -899,7 +1006,7 @@ mod tests {
 
         assert_eq!(
             events(&mut transport, &blank, window()),
-            Err(Failure::InvalidResponse)
+            Err(data(true, CalendarFailure::Identity))
         );
         assert!(transport.requests().is_empty());
     }
@@ -912,7 +1019,7 @@ mod tests {
 
         assert_eq!(
             events(&mut transport, &blank, window()),
-            Err(Failure::InvalidResponse)
+            Err(data(true, CalendarFailure::Identity))
         );
         assert!(transport.requests().is_empty());
     }

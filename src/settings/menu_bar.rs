@@ -1,22 +1,13 @@
-//! Menüleiste preferences: the visible-window block Allgemein carries.
+//! Menüleiste preferences: the visible-window rows Allgemein carries.
 
 use rune::El;
 
 use crate::state::{Action, State, VisibilityKind};
 
-use super::controls::{self, Tok, card, section};
+use super::controls::{self, Tok};
 
-/// The visible-window block: which meetings the menu lists, and for how long.
-pub(crate) fn window(state: &State, p: Tok) -> El {
-    section(
-        p,
-        "visible-meetings",
-        "Sichtbare Termine",
-        [card(p, "visible-card", window_rows(state, p))],
-    )
-}
-
-fn window_rows(state: &State, p: Tok) -> Vec<El> {
+/// Which meetings the menu lists, and for how long.
+pub(crate) fn window_rows(state: &State, p: Tok) -> Vec<El> {
     let window = &state.settings.visibility;
     let kind = window.kind;
     let kind_options = VisibilityKind::ALL

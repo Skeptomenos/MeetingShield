@@ -22,12 +22,17 @@
 //!
 //! # Mapping rules (Swift parity)
 //!
-//! * An event needs a parseable `start` and `end`. A `dateTime` is RFC 3339; a
-//!   `date` is a strict `yyyy-MM-dd` read as UTC midnight and marks the event
-//!   all-day.
+//! * An event needs a parseable `start` and `end`. A `dateTime` is RFC 3339; an
+//!   offsetless `dateTime` is resolved through an explicit IANA `timeZone`, but
+//!   only when that local time is unambiguous. A `date` is a strict
+//!   `yyyy-MM-dd` read as UTC midnight and marks the event all-day.
+//! * An offsetless time with no zone, an unknown zone, an invalid calendar
+//!   date, an invalid clock value, or an ambiguous fall-back / nonexistent
+//!   spring-forward local time is never guessed. No instant is invented.
 //! * An event that cannot be mapped is skipped when its status is `cancelled`
 //!   and fails the whole response with [`CalendarError::InvalidResponse`]
-//!   otherwise, exactly as `mapEventList` does.
+//!   otherwise, exactly as `mapEventList` does. The same applies to a blank
+//!   event id.
 //! * A missing or empty `summary` becomes `Untitled event`.
 //! * Absent `status` is `confirmed`; absent `eventType` is `default`; absent
 //!   `transparency` is busy; `transparent` is free.
@@ -37,8 +42,16 @@
 //! * Conference links come only from `conferenceData.entryPoints` whose type is
 //!   `video` and whose URI classifies as a meeting link.
 //! * `htmlLink` is kept only when it parses as an absolute URL with a host.
-//! * Calendar list ids are scoped `<account>::<calendar>`. A calendar is
+//! * Calendar list ids are scoped `<account>::<calendar>` and kept verbatim,
+//!   including `#` and `@` in Google's holiday ids. A missing or blank
+//!   `summary` shows the neutral label `Kalender`; the calendar id is never
+//!   used as a display name. A blank calendar id is rejected. A calendar is
 //!   selected when `selected` is absent or true, and never when `hidden`.
+//! * `items` must be an explicit JSON array. A missing or null `items` is
+//!   malformed, even when the Google `kind` is present.
+//! * A fractional `originalStartTime` keeps the same scheduled id whether
+//!   Google sent an offset or an IANA zone: both forms go through one parser,
+//!   so the sub-second recurrence identity survives the first refresh.
 //!
 //! # Filtering rules (Swift parity)
 //!
@@ -59,7 +72,8 @@
 
 use std::fmt;
 
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use crate::links::{self, MeetingLink};
@@ -70,7 +84,7 @@ use crate::Meeting;
 pub enum CalendarError {
     /// The payload was not valid JSON for the expected shape.
     Decode(serde_json::Error),
-    /// The payload was well-formed but an event could not be mapped.
+    /// The payload was well-formed but did not describe a usable Google response.
     InvalidResponse,
 }
 
@@ -80,9 +94,9 @@ impl fmt::Display for CalendarError {
             CalendarError::Decode(error) => {
                 write!(f, "Google Calendar response could not be decoded: {error}")
             }
-            CalendarError::InvalidResponse => f.write_str(
-                "Google Calendar response contained an event without a usable start and end",
-            ),
+            CalendarError::InvalidResponse => {
+                f.write_str("Google Calendar response was well-formed but not usable")
+            }
         }
     }
 }
@@ -390,9 +404,12 @@ pub struct EventPage {
 /// `account` and `calendar` label every event; pass the account-scoped calendar
 /// id from [`parse_calendar_list`] so ids stay unique across accounts.
 pub fn parse_events(json: &str, account: &str, calendar: &str) -> Result<EventPage, CalendarError> {
-    let response: EventsResponse = serde_json::from_str(json)?;
-    let mut events = Vec::with_capacity(response.items.len());
-    for event in response.items {
+    let EventsResponse {
+        items,
+        next_page_token,
+    } = serde_json::from_str(json)?;
+    let mut events = Vec::with_capacity(items.len());
+    for event in items {
         match normalize_event(&event, account, calendar) {
             Some(normalized) => events.push(normalized),
             None if event.status.as_deref() == Some("cancelled") => continue,
@@ -401,7 +418,7 @@ pub fn parse_events(json: &str, account: &str, calendar: &str) -> Result<EventPa
     }
     Ok(EventPage {
         events,
-        next_page_token: response.next_page_token,
+        next_page_token,
     })
 }
 
@@ -434,7 +451,7 @@ pub struct GoogleCalendarSummary {
     pub account: String,
     /// The display name of the account the calendar belongs to.
     pub account_display_name: String,
-    /// `summaryOverride` when present, else `summary`.
+    /// `summaryOverride` when present, else `summary`, else `Kalender`.
     pub display_name: String,
     /// Whether Google marks this as the primary calendar.
     pub is_primary: bool,
@@ -459,48 +476,71 @@ pub struct CalendarPage {
 ///
 /// `account` and `display_name` override the identity Google implies. Without
 /// them the primary calendar's id and summary are used, falling back to the
-/// first calendar, then to `google` / `Google Calendar`.
+/// first calendar, then to `google` / `Google Calendar`. A calendar entry
+/// without a usable summary is labelled `Kalender`, never by its id.
 pub fn parse_calendar_list(
     json: &str,
     account: Option<&str>,
     display_name: Option<&str>,
 ) -> Result<CalendarPage, CalendarError> {
-    let response: CalendarListResponse = serde_json::from_str(json)?;
-    let identity = response
-        .items
+    let CalendarListResponse {
+        items,
+        next_page_token,
+    } = serde_json::from_str(json)?;
+    // A blank calendar id would make the scoped id collide with every other
+    // blank id, so the whole page is rejected rather than silently merged.
+    if items.iter().any(|item| item.id.trim().is_empty()) {
+        return Err(CalendarError::InvalidResponse);
+    }
+    let identity = items
         .iter()
         .find(|item| item.primary == Some(true))
-        .or_else(|| response.items.first());
+        .or_else(|| items.first());
     let account = account
         .map(str::to_string)
         .or_else(|| identity.map(|item| item.id.clone()))
         .unwrap_or_else(|| "google".to_string());
     let account_display_name = display_name
         .map(str::to_string)
-        .or_else(|| identity.map(|item| item.summary.clone()))
+        .or_else(|| {
+            identity
+                .and_then(|item| item.summary.as_deref())
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "Google Calendar".to_string());
 
-    let calendars = response
-        .items
+    let calendars = items
         .into_iter()
-        .map(|item| GoogleCalendarSummary {
-            id: format!("{account}::{}", item.id),
-            source_calendar_id: item.id.clone(),
-            account: account.clone(),
-            account_display_name: account_display_name.clone(),
-            display_name: item
+        .map(|item| {
+            let display_name = item
                 .summary_override
-                .unwrap_or_else(|| item.summary.clone()),
-            is_primary: item.primary.unwrap_or(false),
-            is_selected: item.selected.unwrap_or(true) && !item.hidden,
-            color_hex: item.background_color,
-            access_role: item.access_role,
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    item.summary
+                        .as_deref()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or(UNTITLED_CALENDAR)
+                .to_string();
+            GoogleCalendarSummary {
+                id: format!("{account}::{}", item.id),
+                source_calendar_id: item.id.clone(),
+                account: account.clone(),
+                account_display_name: account_display_name.clone(),
+                display_name,
+                is_primary: item.primary.unwrap_or(false),
+                is_selected: item.selected.unwrap_or(true) && !item.hidden,
+                color_hex: item.background_color,
+                access_role: item.access_role,
+            }
         })
         .collect();
 
     Ok(CalendarPage {
         calendars,
-        next_page_token: response.next_page_token,
+        next_page_token,
     })
 }
 
@@ -561,6 +601,8 @@ pub fn sort_agenda(meetings: &mut [&Meeting]) {
 
 #[derive(Debug, Deserialize)]
 struct EventsResponse {
+    // Required: an absent or null array is malformed, even on a Google list
+    // response. Only an explicit `"items": []` reads as an empty page.
     items: Vec<GoogleEvent>,
     #[serde(rename = "nextPageToken", default)]
     next_page_token: Option<String>,
@@ -643,6 +685,7 @@ struct GoogleConferenceEntryPoint {
 
 #[derive(Debug, Deserialize)]
 struct CalendarListResponse {
+    // Required: see [`EventsResponse::items`]. No kind-based relaxation.
     items: Vec<GoogleCalendarListItem>,
     #[serde(rename = "nextPageToken", default)]
     next_page_token: Option<String>,
@@ -651,7 +694,8 @@ struct CalendarListResponse {
 #[derive(Debug, Deserialize)]
 struct GoogleCalendarListItem {
     id: String,
-    summary: String,
+    #[serde(default)]
+    summary: Option<String>,
     #[serde(rename = "summaryOverride", default)]
     summary_override: Option<String>,
     #[serde(default)]
@@ -671,9 +715,28 @@ struct GoogleCalendarListItem {
 /// The Swift mapper's title used when Google sends no summary.
 const UNTITLED_TITLE: &str = "Untitled event";
 
+/// The neutral label used when Google sends no calendar summary.
+///
+/// The calendar id must never become a display name: holiday, group and
+/// opaque provider ids can leak account detail into shared surfaces.
+const UNTITLED_CALENDAR: &str = "Kalender";
+
 fn normalize_event(event: &GoogleEvent, account: &str, calendar: &str) -> Option<NormalizedEvent> {
-    let start = parse_event_date_time(event.start.as_ref())?;
-    let end = parse_event_date_time(event.end.as_ref())?;
+    // A blank id would make every such event share one occurrence identity.
+    if event.id.trim().is_empty() {
+        return None;
+    }
+    let start = parse_event_date_time(event.start.as_ref()?)?;
+    let end = parse_event_date_time(event.end.as_ref()?)?;
+    // Compare resolved instants before truncating to the scheduler's whole seconds.
+    if (end.seconds, end.subsec_nanos) < (start.seconds, start.subsec_nanos) {
+        return None;
+    }
+    // An unresolvable origin must never become the absent-origin occurrence key.
+    let origin = match &event.original_start_time {
+        Some(value) => Some(parse_event_date_time(value)?),
+        None => None,
+    };
 
     let conference_links: Vec<MeetingLink> = event
         .conference_data
@@ -714,18 +777,17 @@ fn normalize_event(event: &GoogleEvent, account: &str, calendar: &str) -> Option
         account: account.to_string(),
         calendar: calendar.to_string(),
         title,
-        start: start.0,
-        end: end.0,
-        time_zone: start.2.clone().or_else(|| end.2.clone()),
-        is_all_day: start.1 || end.1,
+        start: start.seconds,
+        end: end.seconds,
+        time_zone: start.time_zone.clone().or_else(|| end.time_zone.clone()),
+        is_all_day: start.is_all_day || end.is_all_day,
         event_type: EventType::from_google(event.event_type.as_deref()),
         status: EventStatus::from_google(event.status.as_deref()),
         rsvp: rsvp.unwrap_or(Rsvp::Unknown),
         busy: Busy::from_google(event.transparency.as_deref()),
         recurring_event_id: event.recurring_event_id.clone(),
         ical_uid: event.ical_uid.clone(),
-        original_start: parse_event_date_time(event.original_start_time.as_ref())
-            .map(|parsed| parsed.0),
+        original_start: origin.as_ref().map(|parsed| parsed.seconds),
         meeting_room,
         location: event.location.clone(),
         description: event.description.clone(),
@@ -754,15 +816,9 @@ fn normalize_event(event: &GoogleEvent, account: &str, calendar: &str) -> Option
     };
     // The compatibility timestamp is whole seconds. Keep fractional recurrence
     // origins distinct across a Swift cache import and the first Google refresh.
-    if let Some(origin) = event
-        .original_start_time
-        .as_ref()
-        .and_then(|value| value.date_time.as_deref())
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .filter(|date| date.timestamp_subsec_nanos() != 0)
-    {
-        let reference = (origin.timestamp() - crate::import::REFERENCE_DATE_UNIX_SECONDS) as f64
-            + f64::from(origin.timestamp_subsec_nanos()) / 1_000_000_000.0;
+    if let Some(origin) = origin.filter(|origin| origin.subsec_nanos != 0) {
+        let reference = (origin.seconds - crate::import::REFERENCE_DATE_UNIX_SECONDS) as f64
+            + f64::from(origin.subsec_nanos) / 1_000_000_000.0;
         normalized.original_start = Some(crate::import::unix_seconds(reference));
         normalized = crate::migration::schedule_event(&normalized, Some(reference));
     }
@@ -778,20 +834,84 @@ impl Rsvp {
     }
 }
 
-/// `(unix seconds, is all-day, time zone)` for one Google date-time object.
-fn parse_event_date_time(value: Option<&GoogleDateTime>) -> Option<(i64, bool, Option<String>)> {
-    let value = value?;
+/// One parsed Google date-time, keeping the sub-second part for identity.
+///
+/// [`crate::Meeting`] carries whole seconds, but a Swift cache import keeps
+/// fractional recurrence origins in the scheduled id. Every date-time path
+/// feeds this one type so an explicit offset and an offsetless IANA zone can
+/// never disagree about the same instant.
+struct ParsedDateTime {
+    /// Unix seconds, truncated toward the past like [`DateTime::timestamp`].
+    seconds: i64,
+    /// Sub-second part, `0..1_000_000_000`.
+    subsec_nanos: u32,
+    /// True for a `date`-only event.
+    is_all_day: bool,
+    /// The IANA zone Google reported for this value, when present.
+    time_zone: Option<String>,
+}
+
+/// Parse one Google date-time object.
+fn parse_event_date_time(value: &GoogleDateTime) -> Option<ParsedDateTime> {
     if let Some(date_time) = value.date_time.as_deref() {
-        if let Some(seconds) = parse_rfc3339(date_time) {
-            return Some((seconds, false, value.time_zone.clone()));
-        }
+        let (seconds, subsec_nanos) = parse_date_time_exact(date_time, value.time_zone.as_deref())?;
+        return Some(ParsedDateTime {
+            seconds,
+            subsec_nanos,
+            is_all_day: false,
+            time_zone: value.time_zone.clone(),
+        });
     }
     if let Some(date) = value.date.as_deref() {
         if let Some(seconds) = parse_all_day_date(date) {
-            return Some((seconds, true, value.time_zone.clone()));
+            return Some(ParsedDateTime {
+                seconds,
+                subsec_nanos: 0,
+                is_all_day: true,
+                time_zone: value.time_zone.clone(),
+            });
         }
     }
     None
+}
+
+/// `(unix seconds, sub-second nanos)` for a `dateTime`, shared by both forms.
+///
+/// An explicit offset wins. Otherwise Google's offset is optional when
+/// `timeZone` names the zone, so the wall-clock time is resolved through it.
+/// Only an unambiguous local time resolves: a fall-back time that happens
+/// twice and a spring-forward time that never happens are rejected rather than
+/// guessed, and an unknown zone or malformed value yields `None`.
+fn parse_date_time_exact(date_time: &str, time_zone: Option<&str>) -> Option<(i64, u32)> {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(date_time) {
+        return Some((parsed.timestamp(), parsed.timestamp_subsec_nanos()));
+    }
+    let naive = parse_naive_date_time(date_time)?;
+    let timezone: Tz = time_zone?.parse().ok()?;
+    match timezone.from_local_datetime(&naive) {
+        LocalResult::Single(local) => Some((local.timestamp(), local.timestamp_subsec_nanos())),
+        LocalResult::Ambiguous(_, _) | LocalResult::None => None,
+    }
+}
+
+/// A strict `yyyy-MM-ddTHH:MM:SS` with an optional fractional second.
+///
+/// The value must carry no offset or zone designator: `Z`, `+02:00` and a
+/// trailing space are all rejected, so an offset is never silently dropped.
+/// Calendar dates and clock values are range-checked by chrono.
+fn parse_naive_date_time(value: &str) -> Option<NaiveDateTime> {
+    // Chrono permits variable-width components and leap seconds. Preserve the
+    // stricter wall-clock shape before delegating range and fraction parsing.
+    let wall = value.get(..19)?;
+    for (byte, pattern) in wall.bytes().zip(b"0000-00-00T00:00:00") {
+        if !(*pattern == b'0' && byte.is_ascii_digit() || byte == *pattern) {
+            return None;
+        }
+    }
+    if wall.ends_with(":60") || value.ends_with('.') {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok()
 }
 
 fn parse_rfc3339(value: &str) -> Option<i64> {
@@ -1032,11 +1152,22 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_without_items_is_a_decode_error() {
-        assert!(matches!(
-            parse_events("{}", "acct", "acct::primary"),
-            Err(CalendarError::Decode(_))
-        ));
+    fn a_payload_without_an_explicit_items_array_is_a_decode_error() {
+        // A missing or null array is malformed even when the Google kind is
+        // present. Only an explicit `"items": []` reads as an empty page.
+        for json in [
+            "{}",
+            r#"{"kind":"calendar#events"}"#,
+            r#"{"kind":"calendar#events","items":null}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_events(json, "acct", "acct::primary"),
+                    Err(CalendarError::Decode(_))
+                ),
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -1238,11 +1369,20 @@ mod tests {
     }
 
     #[test]
-    fn calendar_list_without_items_is_a_decode_error() {
-        assert!(matches!(
-            parse_calendar_list("{}", None, None),
-            Err(CalendarError::Decode(_))
-        ));
+    fn calendar_list_without_an_explicit_items_array_is_a_decode_error() {
+        for json in [
+            "{}",
+            r#"{"kind":"calendar#calendarList"}"#,
+            r#"{"kind":"calendar#calendarList","items":null}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_calendar_list(json, None, None),
+                    Err(CalendarError::Decode(_))
+                ),
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -1533,5 +1673,502 @@ mod tests {
                 .as_deref(),
             Some("page-2")
         );
+    }
+
+    /// A real empty `events.list` response: Google omits `items` entirely.
+    const EMPTY_EVENTS_PAGE: &str = r#"{
+      "kind": "calendar#events",
+      "etag": "\"p32o8u1r2m3s4t5v6w7x8y9z\"",
+      "summary": "david@example.com",
+      "description": "Synthetic account",
+      "updated": "2026-12-22T08:00:00.000Z",
+      "timeZone": "Europe/Berlin",
+      "accessRole": "owner",
+      "defaultReminders": [{"method": "popup", "minutes": 10}],
+      "nextSyncToken": "CPDAlpqX6sK1uDoSAggA"
+    }"#;
+
+    /// Synthetic `calendarList.list` page with Google resource fields.
+    const CALENDAR_LIST_PAGE: &str = r##"{
+      "kind": "calendar#calendarList",
+      "etag": "\"p33o8u1r2m3s4t5v6w7x8y9z\"",
+      "nextSyncToken": "CPDAlpqX6sK1uDoSAggB",
+      "items": [
+        {
+          "kind": "calendar#calendarListEntry",
+          "etag": "\"p34o8u1r2m3s4t5v6w7x8y9z\"",
+          "id": "david@example.com",
+          "summary": "david@example.com",
+          "timeZone": "Europe/Berlin",
+          "colorId": "1",
+          "backgroundColor": "#ac725e",
+          "foregroundColor": "#1d1d1d",
+          "selected": true,
+          "accessRole": "owner",
+          "defaultReminders": [{"method": "popup", "minutes": 10}],
+          "primary": true
+        },
+        {
+          "kind": "calendar#calendarListEntry",
+          "id": "en.german#holiday@group.v.calendar.google.com",
+          "summary": "Feiertage in Deutschland",
+          "timeZone": "Europe/Berlin",
+          "colorId": "8",
+          "backgroundColor": "#16a765",
+          "foregroundColor": "#1d1d1d",
+          "selected": false,
+          "accessRole": "reader"
+        },
+        {
+          "kind": "calendar#calendarListEntry",
+          "id": "team@group.calendar.google.com",
+          "summary": "Team",
+          "timeZone": "Europe/Berlin",
+          "hidden": true,
+          "selected": true,
+          "accessRole": "writer"
+        }
+      ]
+    }"##;
+
+    /// Synthetic `events.list` page. The start and end have no offset because the
+    /// `timeZone` field carries the zone, which Google allows.
+    const EVENTS_PAGE: &str = r##"{
+      "kind": "calendar#events",
+      "etag": "\"p35o8u1r2m3s4t5v6w7x8y9z\"",
+      "summary": "david@example.com",
+      "updated": "2026-12-22T08:00:00.000Z",
+      "timeZone": "Europe/Berlin",
+      "accessRole": "owner",
+      "defaultReminders": [{"method": "popup", "minutes": 10}],
+      "nextPageToken": "page-2",
+      "items": [
+        {
+          "kind": "calendar#event",
+          "etag": "\"p36o8u1r2m3s4t5v6w7x8y9z\"",
+          "id": "_60q30c1g60o30e1i60o4ac1g60rj8gpl",
+          "status": "confirmed",
+          "htmlLink": "https://www.google.com/calendar/event?eid=NjBxMzBjMWc2MG8zMGUxaTYwbzRhYzFnNjByajhncGw",
+          "created": "2026-12-01T09:00:00.000Z",
+          "updated": "2026-12-20T17:30:00.000Z",
+          "summary": "Weekly sync",
+          "description": "Agenda: https://example.com/notes",
+          "location": "BER - R99 - Boardroom",
+          "creator": {"email": "david@example.com", "self": true},
+          "organizer": {"email": "david@example.com", "self": true},
+          "start": {"dateTime": "2026-12-22T10:00:00", "timeZone": "Europe/Berlin"},
+          "end": {"dateTime": "2026-12-22T10:30:00", "timeZone": "Europe/Berlin"},
+          "recurringEventId": "_60q30c1g60o30e1i60o4ac1g60rj8gpl_20261222T090000Z",
+          "originalStartTime": {"dateTime": "2026-12-22T10:00:00", "timeZone": "Europe/Berlin"},
+          "iCalUID": "abc123@google.com",
+          "sequence": 0,
+          "attendees": [
+            {"email": "david@example.com", "self": true, "responseStatus": "accepted"},
+            {"email": "ber-r99@resource.calendar.google.com", "displayName": "BER - R99 - Boardroom", "resource": true, "responseStatus": "accepted"}
+          ],
+          "conferenceData": {
+            "entryPoints": [{"entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij", "label": "meet.google.com/abc-defg-hij"}],
+            "conferenceId": "abc-defg-hij",
+            "conferenceSolution": {"key": {"type": "hangoutsMeet"}, "name": "Google Meet"}
+          },
+          "eventType": "default",
+          "transparency": "opaque"
+        }
+      ]
+    }"##;
+
+    #[test]
+    fn an_events_page_without_items_is_rejected_despite_the_google_kind() {
+        assert!(matches!(
+            parse_events(EMPTY_EVENTS_PAGE, "acct", "acct::primary"),
+            Err(CalendarError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn a_calendar_list_page_keeps_valid_ids_scoping_selection_and_colours() {
+        let page = parse_calendar_list(CALENDAR_LIST_PAGE, None, None).expect("calendar list");
+
+        assert_eq!(page.next_page_token, None);
+        assert_eq!(page.calendars.len(), 3);
+        assert!(page
+            .calendars
+            .iter()
+            .all(|calendar| calendar.account == "david@example.com"));
+        assert_eq!(page.calendars[0].id, "david@example.com::david@example.com");
+        assert_eq!(
+            page.calendars[1].source_calendar_id,
+            "en.german#holiday@group.v.calendar.google.com"
+        );
+        assert_eq!(
+            page.calendars[1].id,
+            "david@example.com::en.german#holiday@group.v.calendar.google.com"
+        );
+        assert_eq!(page.calendars[1].display_name, "Feiertage in Deutschland");
+        assert!(!page.calendars[1].is_selected);
+        assert_eq!(page.calendars[1].access_role.as_deref(), Some("reader"));
+        assert_eq!(page.calendars[1].color_hex.as_deref(), Some("#16a765"));
+        assert_eq!(page.calendars[2].color_hex, None);
+        assert!(!page.calendars[2].is_selected, "hidden beats selected");
+    }
+
+    #[test]
+    fn an_events_page_maps_ids_instants_room_and_join_url() {
+        let page = parse_events(EVENTS_PAGE, "acct", "acct::primary").expect("events page");
+
+        assert_eq!(page.next_page_token.as_deref(), Some("page-2"));
+        let event = &page.events[0];
+        assert_eq!(event.id, "_60q30c1g60o30e1i60o4ac1g60rj8gpl");
+        assert_eq!(event.start, utc(2026, 12, 22, 9, 0));
+        assert_eq!(event.end, utc(2026, 12, 22, 9, 30));
+        assert_eq!(event.original_start, Some(utc(2026, 12, 22, 9, 0)));
+        assert_eq!(event.time_zone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(event.meeting_room.as_deref(), Some("BER - R99 - Boardroom"));
+        assert_eq!(
+            event.join_url().as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(event.organizer_domain.as_deref(), Some("example.com"));
+        assert_eq!(
+            event.attendee_domains,
+            vec!["example.com", "resource.calendar.google.com"]
+        );
+        assert!(event.html_link.is_some());
+    }
+
+    #[test]
+    fn event_and_calendar_ids_are_kept_verbatim_and_account_scoped() {
+        let json = r##"{"items":[{
+          "id": "_60q30c1g60o30e1i60o4ac1g60rj8gpl",
+          "summary": "Weekly",
+          "start": {"dateTime": "2026-05-22T10:00:00Z"},
+          "end": {"dateTime": "2026-05-22T11:00:00Z"}
+        }]}"##;
+        let calendar = "a@example.com::en.german#holiday@group.v.calendar.google.com";
+
+        let first = parse_events(json, "a@example.com", calendar).expect("first account");
+        let second = parse_events(json, "b@example.com", calendar).expect("second account");
+
+        assert_eq!(first.events[0].id, "_60q30c1g60o30e1i60o4ac1g60rj8gpl");
+        assert_eq!(first.events[0].calendar, calendar);
+        assert_ne!(
+            first.events[0].occurrence_id(),
+            second.events[0].occurrence_id(),
+            "the same Google id in two accounts must not collide"
+        );
+    }
+
+    #[test]
+    fn blank_event_and_calendar_ids_fail_closed() {
+        let blank_event = r#"{"items":[{"id":"   ","start":{"dateTime":"2026-05-22T10:00:00Z"},"end":{"dateTime":"2026-05-22T11:00:00Z"}}]}"#;
+        assert!(matches!(
+            parse_events(blank_event, "acct", "acct::primary"),
+            Err(CalendarError::InvalidResponse)
+        ));
+
+        let blank_calendar = r#"{"items":[{"id":"","summary":"No id"}]}"#;
+        assert!(matches!(
+            parse_calendar_list(blank_calendar, Some("acct"), None),
+            Err(CalendarError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn a_calendar_entry_without_a_summary_uses_a_neutral_label() {
+        let json = r#"{"items":[
+            {"id":"bare@example.com","selected":true},
+            {"id":"en.german#holiday@group.v.calendar.google.com","summary":null},
+            {"id":"_opaque_provider_id_123","summary":"   "}
+        ]}"#;
+
+        let page = parse_calendar_list(json, Some("acct"), Some("Acct")).expect("calendar entries");
+
+        assert!(page
+            .calendars
+            .iter()
+            .all(|calendar| calendar.display_name == "Kalender"));
+        // The opaque provider id is still the identity, never the display name.
+        assert_eq!(page.calendars[0].source_calendar_id, "bare@example.com");
+        assert_eq!(
+            page.calendars[1].source_calendar_id,
+            "en.german#holiday@group.v.calendar.google.com"
+        );
+        assert!(page.calendars[0].is_selected);
+    }
+
+    #[test]
+    fn malformed_list_rows_fail_instead_of_becoming_empty_pages() {
+        for json in [
+            r#"{"items":[{"summary":"No id"}]}"#,
+            r#"{"items":"not-an-array"}"#,
+            r#"{"items":{}}"#,
+            r#"{"items":[{"id":7,"summary":"Number id"}]}"#,
+            r#"{"items":[{"id":"x","summary":123}]}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_events(json, "acct", "acct::primary"),
+                    Err(CalendarError::Decode(_))
+                ),
+                "events: {json}"
+            );
+            assert!(
+                matches!(
+                    parse_calendar_list(json, Some("acct"), None),
+                    Err(CalendarError::Decode(_))
+                ),
+                "calendar list: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_offsetless_date_time_uses_the_explicit_iana_zone() {
+        let json = r#"{"items":[{
+          "id": "zoned",
+          "start": {"dateTime": "2026-05-22T10:00:00", "timeZone": "Europe/Berlin"},
+          "end": {"dateTime": "2026-05-22T11:00:00", "timeZone": "Europe/Berlin"}
+        }]}"#;
+
+        let event = &parse_events(json, "acct", "acct::primary")
+            .expect("mapped zoned event")
+            .events[0];
+
+        assert!(!event.is_all_day);
+        assert_eq!(event.start, utc(2026, 5, 22, 8, 0));
+        assert_eq!(event.end, utc(2026, 5, 22, 9, 0));
+        assert_eq!(event.time_zone.as_deref(), Some("Europe/Berlin"));
+    }
+
+    #[test]
+    fn offsetless_fractional_seconds_keep_the_whole_second() {
+        let json = r#"{"items":[{
+          "id": "fractional",
+          "start": {"dateTime": "2026-05-22T10:00:00.500", "timeZone": "Europe/Berlin"},
+          "end": {"dateTime": "2026-05-22T11:00:00.999999", "timeZone": "Europe/Berlin"}
+        }]}"#;
+
+        let event = &parse_events(json, "acct", "acct::primary")
+            .expect("mapped fractional event")
+            .events[0];
+
+        assert_eq!(event.start, utc(2026, 5, 22, 8, 0));
+        assert_eq!(event.end, utc(2026, 5, 22, 9, 0));
+    }
+
+    #[test]
+    fn a_half_hour_zone_is_applied_without_rounding() {
+        let json = r#"{"items":[{
+          "id": "kolkata",
+          "start": {"dateTime": "2026-05-22T10:00:00", "timeZone": "Asia/Kolkata"},
+          "end": {"dateTime": "2026-05-22T11:00:00", "timeZone": "Asia/Kolkata"}
+        }]}"#;
+
+        let event = &parse_events(json, "acct", "acct::primary")
+            .expect("mapped half-hour zone")
+            .events[0];
+
+        assert_eq!(event.start, utc(2026, 5, 22, 4, 30));
+        assert_eq!(event.end, utc(2026, 5, 22, 5, 30));
+    }
+
+    #[test]
+    fn an_explicit_offset_wins_over_the_zone_field() {
+        let json = r#"{"items":[{
+          "id": "offset-wins",
+          "start": {"dateTime": "2026-05-22T10:00:00Z", "timeZone": "America/New_York"},
+          "end": {"dateTime": "2026-05-22T11:00:00Z", "timeZone": "America/New_York"}
+        }]}"#;
+
+        let event = &parse_events(json, "acct", "acct::primary")
+            .expect("mapped offset event")
+            .events[0];
+
+        assert_eq!(event.start, utc(2026, 5, 22, 10, 0));
+        assert_eq!(event.end, utc(2026, 5, 22, 11, 0));
+    }
+
+    #[test]
+    fn only_explicit_offsets_disambiguate_repeated_berlin_origins() {
+        let body = r#"{"items":[{"id":"instance","recurringEventId":"series",
+            "originalStartTime":{"dateTime":"2026-10-25T02:30:00","timeZone":"Europe/Berlin"},
+            "start":{"dateTime":"2026-10-25T10:00:00Z"},"end":{"dateTime":"2026-10-25T11:00:00Z"}}]}"#;
+        let origins = ["+02:00", "+01:00"].map(|offset| {
+            let explicit = body.replace("02:30:00", &format!("02:30:00{offset}"));
+            parse_events(&explicit, "a", "a::primary").unwrap().events[0]
+                .original_start
+                .unwrap()
+        });
+        assert_eq!(origins[1] - origins[0], 3600);
+        let cancelled = body.replace("\"id\"", "\"status\":\"cancelled\",\"id\"");
+        assert!(parse_events(&cancelled, "a", "a::primary")
+            .unwrap()
+            .events
+            .is_empty());
+        assert!(matches!(
+            parse_events(body, "a", "a::primary"),
+            Err(CalendarError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn reversed_explicit_fractional_and_all_day_intervals_are_unmappable() {
+        for pair in [
+            r#""start":{"dateTime":"2026-10-25T10:00:00+01:00"},"end":{"dateTime":"2026-10-25T10:30:00+05:30"}"#,
+            r#""start":{"dateTime":"2026-10-25T10:00:00.900Z"},"end":{"dateTime":"2026-10-25T10:00:00.100Z"}"#,
+            r#""start":{"date":"2026-10-26"},"end":{"date":"2026-10-25"}"#,
+        ] {
+            let body = format!(r#"{{"items":[{{"id":"x",{pair}}}]}}"#);
+            assert!(matches!(
+                parse_events(&body, "a", "a::primary"),
+                Err(CalendarError::InvalidResponse)
+            ));
+            let cancelled = body.replace("\"id\"", "\"status\":\"cancelled\",\"id\"");
+            assert!(parse_events(&cancelled, "a", "a::primary")
+                .unwrap()
+                .events
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn an_offsetless_original_start_keeps_the_instance_identity() {
+        let json = r#"{"items":[{
+          "id": "series-2026",
+          "summary": "Weekly",
+          "recurringEventId": "series",
+          "start": {"dateTime": "2026-05-22T10:00:00", "timeZone": "Europe/Berlin"},
+          "end": {"dateTime": "2026-05-22T11:00:00", "timeZone": "Europe/Berlin"},
+          "originalStartTime": {"dateTime": "2026-05-22T10:00:00", "timeZone": "Europe/Berlin"}
+        }]}"#;
+
+        let event = &parse_events(json, "acct", "acct::primary")
+            .expect("mapped recurring instance")
+            .events[0];
+
+        assert_eq!(event.original_start, Some(utc(2026, 5, 22, 8, 0)));
+        assert_eq!(
+            event.occurrence_id(),
+            format!(
+                "google::acct::acct::primary::series-2026::{}",
+                utc(2026, 5, 22, 8, 0)
+            )
+        );
+    }
+
+    #[test]
+    fn fractional_recurrence_identity_matches_for_offset_and_offsetless_origins() {
+        // Both origins are the same instant: 10:00:00.500Z. A Swift cache
+        // import keeps the fraction in the occurrence identity, so the Google
+        // refresh must produce the same scheduled id either way.
+        let explicit = r#"{"items":[{
+          "id": "series-2026",
+          "recurringEventId": "series",
+          "iCalUID": "series-2026@google.com",
+          "start": {"dateTime": "2026-05-22T10:00:00Z"},
+          "end": {"dateTime": "2026-05-22T11:00:00Z"},
+          "originalStartTime": {"dateTime": "2026-05-22T10:00:00.500Z"}
+        }]}"#;
+        let offsetless = r#"{"items":[{
+          "id": "series-2026",
+          "recurringEventId": "series",
+          "iCalUID": "series-2026@google.com",
+          "start": {"dateTime": "2026-05-22T10:00:00Z"},
+          "end": {"dateTime": "2026-05-22T11:00:00Z"},
+          "originalStartTime": {"dateTime": "2026-05-22T12:00:00.500", "timeZone": "Europe/Berlin"}
+        }]}"#;
+        let reference =
+            (utc(2026, 5, 22, 10, 0) - crate::import::REFERENCE_DATE_UNIX_SECONDS) as f64 + 0.5;
+        let expected_id = format!("series-2026\u{1f}swift-origin:{reference}");
+        let expected_uid = format!("series-2026@google.com\u{1f}swift-origin:{reference}");
+
+        let explicit = &parse_events(explicit, "acct", "acct::primary")
+            .expect("explicit origin")
+            .events[0];
+        let offsetless = &parse_events(offsetless, "acct", "acct::primary")
+            .expect("offsetless origin")
+            .events[0];
+
+        assert_eq!(explicit.id, expected_id);
+        assert_eq!(offsetless.id, expected_id);
+        assert_eq!(explicit.ical_uid.as_deref(), Some(expected_uid.as_str()));
+        assert_eq!(offsetless.ical_uid.as_deref(), Some(expected_uid.as_str()));
+        assert_eq!(explicit.original_start, offsetless.original_start);
+    }
+
+    #[test]
+    fn offsetless_date_times_fail_closed_on_bad_dates_zones_and_offsets() {
+        for (date_time, time_zone) in [
+            ("2026-02-30T10:00:00", "Europe/Berlin"),
+            ("2026-13-01T10:00:00", "Europe/Berlin"),
+            ("2026-05-22T24:00:00", "Europe/Berlin"),
+            ("2026-05-22T10:60:00", "Europe/Berlin"),
+            ("2026-05-22T10:00:00", "Not/AZone"),
+            ("2026-05-22T10:00:00", ""),
+            ("2026-05-22T10:00:00+99:00", "Europe/Berlin"),
+            ("2026-05-22 10:00:00", "Europe/Berlin"),
+            ("2026-05-22T10:00:00.", "Europe/Berlin"),
+            ("2026-05-22T10:00:00.abc", "Europe/Berlin"),
+        ] {
+            let json = format!(
+                r#"{{"items":[{{"id":"bad","start":{{"dateTime":"{date_time}","timeZone":"{time_zone}"}},"end":{{"dateTime":"{date_time}","timeZone":"{time_zone}"}}}}]}}"#
+            );
+
+            assert!(
+                matches!(
+                    parse_events(&json, "acct", "acct::primary"),
+                    Err(CalendarError::InvalidResponse)
+                ),
+                "{date_time} in {time_zone:?} must not be guessed"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_and_nonexistent_local_times_are_rejected() {
+        for date_time in [
+            // Berlin falls back on this date, so 02:30 happens twice.
+            "2026-10-25T02:30:00",
+            // Berlin springs forward on this date, so 02:30 never happens.
+            "2026-03-29T02:30:00",
+        ] {
+            let json = format!(
+                r#"{{"items":[{{"id":"bad","start":{{"dateTime":"{date_time}","timeZone":"Europe/Berlin"}},"end":{{"dateTime":"{date_time}","timeZone":"Europe/Berlin"}}}}]}}"#
+            );
+
+            assert!(
+                matches!(
+                    parse_events(&json, "acct", "acct::primary"),
+                    Err(CalendarError::InvalidResponse)
+                ),
+                "{date_time} is not a single local instant"
+            );
+
+            let cancelled = format!(
+                r#"{{"items":[{{"id":"gone","status":"cancelled","start":{{"dateTime":"{date_time}","timeZone":"Europe/Berlin"}}}}]}}"#
+            );
+            assert!(
+                parse_events(&cancelled, "acct", "acct::primary")
+                    .expect("a cancelled event is skipped")
+                    .events
+                    .is_empty(),
+                "{date_time} must not make a cancelled event fatal"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_incremental_event_without_times_is_skipped() {
+        let json = r#"{"items":[{
+          "kind": "calendar#event",
+          "id": "_60q30c1g60o30e1i60o4ac1g60rj8gpl",
+          "status": "cancelled",
+          "recurringEventId": "_60q30c1g60o30e1i60o4ac1g60rj8gpl",
+          "originalStartTime": {"dateTime": "2026-05-22T10:00:00", "timeZone": "Europe/Berlin"}
+        }]}"#;
+
+        let page = parse_events(json, "acct", "acct::primary").expect("cancelled page");
+
+        assert!(page.events.is_empty());
     }
 }

@@ -2417,25 +2417,9 @@ fn removing_one_of_two_accounts_keeps_the_survivors_alert_and_join() {
         "the survivor's own link is opened: {:?}",
         f.browser.events()
     );
-    let strip = f
-        .state
-        .fallbacks
-        .last()
-        .map(|alert| alert.state.clone())
-        .unwrap_or_else(|| {
-            panic!(
-                "the join is reported: browser={:?} warnings={:?} due={:?}",
-                f.browser.events(),
-                f.state.warnings,
-                f.state
-                    .due()
-                    .iter()
-                    .map(|e| e.id.clone())
-                    .collect::<Vec<_>>(),
-            )
-        });
-    assert_eq!(strip.event_id.as_deref(), Some(other_meeting().as_str()));
-    assert!(strip.error.is_none(), "strip: {strip:?}");
+    assert!(f.state.fallbacks.is_empty() && f.state.warnings.status.is_none());
+    assert!(f.state.due().is_empty(), "the join handled the reminder");
+    assert_ne!(f.state.surface, Surface::Alert, "nothing is left to alert");
 
     let cache = SyncCache::load(&f.store().cache_path()).unwrap_or_default();
     assert!(
@@ -2513,27 +2497,7 @@ fn a_join_routes_each_accounts_own_link_through_the_selected_profile() {
             .any(|line| line.contains(join_link(OTHER_ACCOUNT))),
         "the other account's link was opened by mistake: {first:?}"
     );
-    let strip = f
-        .state
-        .fallbacks
-        .last()
-        .map(|alert| alert.state.clone())
-        .unwrap_or_else(|| {
-            panic!(
-                "the join is reported: launches={:?} warnings={:?} due={:?} alerting={:?} effects={:?}",
-                launches.events(),
-                f.state.warnings,
-                f.state.due().iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
-                f.state.alerting().iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
-                f.state.effects,
-            )
-        });
-    assert_eq!(strip.event_id.as_deref(), Some(work_meeting().as_str()));
-    assert_eq!(strip.opened_in, "Google Chrome (Default)");
-    assert!(
-        strip.error.is_none() && strip.warning.is_none(),
-        "{strip:?}"
-    );
+    assert!(f.state.fallbacks.is_empty() && f.state.warnings.status.is_none());
     assert!(
         !f.state.due().iter().any(|e| e.id == work_meeting()),
         "the joined occurrence is acknowledged"

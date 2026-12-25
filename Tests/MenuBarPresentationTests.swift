@@ -66,7 +66,7 @@ struct MenuBarPresentationTests {
     func disconnectedStateUsesDisconnectedIcon() throws {
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let domain = "MenuBarPresentationTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("MenuBarPresentationTests")
         defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
         let controller = MeetingShieldController(
             settingsStore: AppSettingsStore(domainName: domain),

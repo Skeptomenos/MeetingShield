@@ -1,11 +1,12 @@
 # Meeting Shield index
 
-Reconciled: 2026-12-21 for the local Rune diagnostics checkout. The September 12 GitHub and Linear check covered core reliability PR #242 (merged at `77fcf7a3`) and native redesign PR #247 (merged at `e2ae2f1a`). Code integration does not close broader installed-app acceptance or deferred work.
+Reconciled: 2026-12-25 for the Rune 0.2.7 release. The September 12 GitHub and Linear check covered core reliability PR #242 (merged at `77fcf7a3`) and native redesign PR #247 (merged at `e2ae2f1a`). Code integration does not close broader installed-app acceptance or deferred work.
 
 ## Continue work
 
 | Workstream | Plan and checkout | Tracking |
 | --- | --- | --- |
+| Rune refresh and popover | `apps/meeting-shield/DEV-441-refresh`, [PR #476](https://github.com/Skeptomenos/ai-dev/pull/476) | DEV-441 |
 | Rune account diagnostics | [Diagnostics plan](_planning/plans/diagnostics.md), `apps/meeting-shield/DEV-440-diagnostics` | DEV-440 |
 | Rune rewrite | [Rune plan](_planning/plans/rune-rewrite.md), `apps/meeting-shield/rune-rewrite` | DEV-437 |
 | Core reliability | [Core plan](_planning/plans/2026-08-31-close-capability-and-reliability-gaps.md), available on main | DEV-151; [merged PR #242](https://github.com/Skeptomenos/ai-dev/pull/242) |

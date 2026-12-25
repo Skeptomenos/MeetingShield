@@ -162,7 +162,7 @@ struct ProtectionHealthSummaryTests {
     func controllerCopiesCurrentSummary() throws {
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let domain = "ProtectionHealthSummaryTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("ProtectionHealthSummaryTests")
         defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
         let settings = AppSettingsStore(domainName: domain)
         let capture = ClipboardCapture()
@@ -186,7 +186,7 @@ struct ProtectionHealthSummaryTests {
     func controllerDerivesRefreshAndSchedulerHealth() async throws {
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let domain = "ProtectionHealthControllerTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("ProtectionHealthControllerTests")
         defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
         let clock = AdvancingTestClock(now)
         let settings = AppSettingsStore(domainName: domain)
@@ -220,7 +220,7 @@ struct ProtectionHealthSummaryTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let blockedParent = directory.appending(path: "blocked")
         try Data("occupied".utf8).write(to: blockedParent)
-        let domain = "ProtectionHealthCacheTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("ProtectionHealthCacheTests")
         defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
         let settings = AppSettingsStore(domainName: domain)
         let controller = MeetingShieldController(
@@ -243,7 +243,7 @@ struct ProtectionHealthSummaryTests {
     func controllerSurfacesBlockedNotifications() async throws {
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let domain = "ProtectionHealthNotificationTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("ProtectionHealthNotificationTests")
         defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
         let settings = AppSettingsStore(domainName: domain)
         settings.update { $0.presentationModeDefault = true }
@@ -267,7 +267,7 @@ struct ProtectionHealthSummaryTests {
     func coordinatorDerivesPerAccountCoverage() async throws {
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let domain = "ProtectionHealthCoverageTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("ProtectionHealthCoverageTests")
         defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
         let settings = AppSettingsStore(domainName: domain)
         let accountA = ConnectedCalendarAccount(id: "private-a@example.com", displayName: "Private A")

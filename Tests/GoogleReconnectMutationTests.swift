@@ -274,7 +274,7 @@ struct GoogleReconnectMutationTests {
             )
             self.marker = marker
             self.directory = directory
-            self.domain = "GoogleReconnectMutationTests.\(marker)"
+            self.domain = TestPreferences.domain("GoogleReconnectMutationTests")
             self.clientID = clientID
             self.accountA = accountA
             self.accountB = accountB

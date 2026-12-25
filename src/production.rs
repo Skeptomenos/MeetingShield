@@ -1080,10 +1080,7 @@ fn hide_alert(state: &mut State) -> bool {
 
 /// Effects that only exist to describe the preview. They never carry host work.
 fn is_preview_effect(effect: &Effect) -> bool {
-    matches!(
-        effect,
-        Effect::Log("alertPreview") | Effect::Log("menuPreview")
-    )
+    matches!(effect, Effect::Log("alertPreview"))
 }
 
 /// What the runtime knows about its own ability to protect.

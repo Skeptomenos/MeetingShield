@@ -144,6 +144,21 @@ pub fn multiclient() -> State {
             ("acct-club", "synthetic-private"),
         ],
     );
+    // One failing account keeps its problem, its fix and its healthy neighbours on screen.
+    let now = state.now.timestamp();
+    for id in [WORK_ACCOUNT, PERSONAL_ACCOUNT, "acct-team", "acct-club"] {
+        state.diagnostics.record(id, Some(now - 60), None, 0, None);
+    }
+    state.diagnostics.record(
+        WORK_ACCOUNT,
+        None,
+        Some(shield_engine::sync::Failure::OAuth {
+            status: Some(400),
+            reason: shield_engine::sync::OAuthFailure::InvalidRequestWithoutSecret,
+        }),
+        1,
+        Some(now + 60),
+    );
     state.refresh();
     state.surface = Surface::Settings;
     state

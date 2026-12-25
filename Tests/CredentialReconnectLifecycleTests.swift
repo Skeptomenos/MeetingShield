@@ -225,7 +225,7 @@ struct CredentialReconnectLifecycleTests {
         let settings: AppSettingsStore
 
         init() throws {
-            let domain = "CredentialReconnectLifecycleTests.\(UUID().uuidString)"
+            let domain = TestPreferences.domain("CredentialReconnectLifecycleTests")
             self.domain = domain
             directory = try TestTempDirectory.make()
             settings = AppSettingsStore(domainName: domain)

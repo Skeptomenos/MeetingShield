@@ -82,7 +82,13 @@ Open the Settings preview and compare it with the shared Rune Shield. Confirm th
 
 Check quiet login, missing tray recovery and repeated Finder reopen with Settings hidden and visible. Reopen during a Shield, strip or browser recovery must wait without dismissing it. Close preview with the native window control and verify normal agenda actions resume.
 
-From agenda status, choose **Diagnoseexport …**. Verify **Allgemein** opens without a picker. Choose **Anonymen Bericht sichern…**, cancel, then repeat and save locally. Verify cancellation creates no report. Check exported content separately with synthetic privacy markers.
+Raise a problem, open the agenda status and choose **Diagnoseexport …**. Verify **Allgemein** opens without a picker. Without a problem, verify the agenda shows no status panel. Choose **Anonymer Diagnosebericht → Sichern…**, cancel, then repeat and save locally. Verify cancellation creates no report. Check exported content separately with synthetic privacy markers.
+
+### Calendar refresh
+
+Use synthetic pages for the [refresh rules](TECH.md#calendar-refresh). Check a missing summary, equivalent offset and IANA timestamps, and recurring occurrence identity. Reject ambiguous or nonexistent times, invalid dates, missing IDs and malformed pages. Compare a valid empty `items` array with a missing or null array.
+
+With yesterday’s fetch window and repeated failures, check that today retains known meetings and **Beitreten**. Verify compact warnings, reachable remedies and a distinct out-of-range notice beyond the requested dates. Compare the German diagnosis with the allowlisted report code. Include malformed HTTP 200 responses and synthetic privacy markers. Never request a raw calendar response to diagnose a live failure.
 
 ### Multiple Google desktop clients
 

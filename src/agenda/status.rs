@@ -14,8 +14,6 @@ use rune::{El, Icon, TextStyle, col, el, icon, row, text};
 use crate::state::{Action, AgendaCoverage, HealthAction, HealthLevel, State};
 use crate::ui;
 
-use super::coverage::Coverage;
-
 // ---------------------------------------------------------------------------------------------
 // Icons (drawn as SVG, like the agenda's own set, so the panel needs no icon font).
 // ---------------------------------------------------------------------------------------------
@@ -49,6 +47,7 @@ struct Risk {
     notification: bool,
     /// A short error status, such as a failed refresh.
     error: bool,
+    account_issue: bool,
     /// Visible meetings came from the local cache.
     cache: bool,
     /// The last complete fetch is older than the sync window allows.
@@ -72,8 +71,13 @@ impl Risk {
         Self {
             health: state.health.level != HealthLevel::Healthy,
             persistence: state.warnings.persistence,
-            notification: state.warnings.notification.is_some(),
+            notification: notification_message(state).is_some(),
             error: state.warnings.status.is_some(),
+            account_issue: state
+                .warnings
+                .status
+                .as_deref()
+                .is_some_and(settings_remedy),
             cache: state.events.iter().any(|event| event.from_cache),
             stale,
             coverage: matches!(coverage, AgendaCoverage::Partial | AgendaCoverage::Unknown)
@@ -90,9 +94,7 @@ impl Risk {
             self.persistence,
             self.notification,
             self.error,
-            self.cache,
-            self.stale,
-            self.coverage,
+            !self.account_issue && (self.cache || self.stale || self.coverage),
             self.connecting,
             self.presentation,
             self.browser,
@@ -149,7 +151,7 @@ pub(super) fn warning(state: &State) -> Option<El> {
             .center()
             .radius(5.0)
             .motion(motion::SNAPPY)
-            .on_press(ui::on(Action::ToggleHealth))
+            .on_press(super::toggle_panel)
             .child(icon(&WARNING, 16.0).color(t.warning)),
     )
 }
@@ -158,59 +160,61 @@ pub(super) fn warning(state: &State) -> Option<El> {
 // Panel
 // ---------------------------------------------------------------------------------------------
 
+/// Whether anything needs the person. Only then is there a panel to open.
+pub(super) fn raised(state: &State) -> bool {
+    Risk::of(state).any()
+}
+
 /// The detailed, actionable status panel.
 ///
-/// Mount it only while [`State::health_expanded`] is set. It keeps the health block's controls
+/// Mount it only while [`State::health_expanded`] is set and [`raised`] holds. It keeps the health block's controls
 /// and adds one German line per risk from [`Risk`], each with the action that resolves it.
 pub(super) fn details(state: &State) -> El {
     let t = ui::theme(state);
-    let day = state.agenda_day.unwrap_or(state.month.today);
-    let coverage = Coverage::new(state);
+    let risk = Risk::of(state);
 
     let mut panel = col()
         .key("status-details")
         .w_full()
-        .gap(7.0)
+        .gap(4.0)
         .py(2.0)
         .child(heading(state, &t));
 
-    // The old block claimed coverage only when the day was verified or nothing was connected.
-    // Anything else is named by the risk lines below, so the panel never claims more than it knows.
     if state.health.level == HealthLevel::Unavailable {
         panel = panel.child(ui::caption(
             &t,
             super::german_status(&state.health.coverage),
         ));
-    } else if coverage.verified(day) {
-        let count = state
-            .agenda()
-            .iter()
-            .filter(|event| super::calendar::occurs(event, day))
-            .count();
-        let label = if count == 1 { "Termin" } else { "Termine" };
-        panel = panel.child(ui::caption(
-            &t,
-            &format!("{count} {label} im angezeigten Zeitraum"),
-        ));
     }
+    // The healthy schedule line is no news beside a problem.
     let schedule = if state.health.schedule.starts_with("Alerts ") {
-        format!(
-            "Standardvorlauf: {}",
-            ui::countdown(
-                state.now + chrono::Duration::seconds(state.settings.default_lead),
-                state.now
-            )
-        )
+        String::new()
     } else {
         state
             .health
             .schedule
             .split_inclusive(". ")
+            .filter(|part| match part.trim() {
+                "Some selected calendars could not be refreshed." => {
+                    !(risk.account_issue || risk.coverage || risk.stale)
+                }
+                "Reconnect Google Calendar in Settings to resume refreshes." => !risk.account_issue,
+                "Cached meetings may be out of date." | "Meetings come from the local cache." => {
+                    !(risk.cache || risk.account_issue)
+                }
+                NOTIFICATION_SUMMARY | "A reminder could not be delivered by notification." => {
+                    !risk.notification
+                }
+                "Local settings could not be read or saved." => !risk.persistence,
+                _ => true,
+            })
             .map(|part| super::german_status(part.trim()))
             .collect::<Vec<_>>()
             .join(" ")
     };
-    panel = panel.child(ui::caption(&t, &schedule));
+    if !schedule.is_empty() {
+        panel = panel.child(ui::caption(&t, &schedule));
+    }
 
     let risks = risk_lines(state, &t);
     if !risks.is_empty() {
@@ -219,7 +223,9 @@ pub(super) fn details(state: &State) -> El {
     if let Some(recovery) = recovery(state, &t) {
         panel = panel.child(recovery);
     }
-    if !state.health.actions.is_empty() {
+    let notification_only =
+        risk.notification && risk.count() == 1 && state.health.level != HealthLevel::Unavailable;
+    if !state.health.actions.is_empty() && !risk.account_issue && !notification_only {
         panel = panel.child(actions(state, &t));
     }
     panel
@@ -288,51 +294,57 @@ fn risk_lines(state: &State, t: &ui::Tok) -> Vec<El> {
                 ),
         );
     }
-    if risk.notification
-        && let Some(message) = &state.warnings.notification
-    {
-        lines.push(warning_line(t, "status-notification", message, &BELL_OFF));
-    }
     if risk.error
         && let Some(message) = &state.warnings.status
     {
         let line = status_text(message);
-        lines.push(warning_line(t, "status-error", &line, &WARNING));
-        // An account's own diagnosis belongs in Settings, where its state and remedy live.
-        // The panel names the problem once and offers that route instead of repeating details.
-        if settings_remedy(message) {
-            lines.push(text_action(
+        let mut issue = warning_line(t, "status-error", &line, &WARNING);
+        if risk.account_issue {
+            issue = issue.child(text_action(
                 t,
                 "status-error-settings",
-                "Konten in den Einstellungen prüfen",
+                "Konten prüfen",
                 Action::PerformHealth(HealthAction::OpenSettings),
             ));
         }
+        lines.push(issue);
     }
-    if risk.cache {
-        lines.push(warning_line(
-            t,
-            "status-cache",
-            "Termine stammen aus dem Zwischenspeicher und können veraltet sein.",
-            &WARNING,
-        ));
+    if let Some(message) = notification_message(state) {
+        let mut issue = warning_line(t, "status-notification", message, &BELL_OFF);
+        if matches!(message, DENIED | QUIET | UNDECIDED | NOTIFICATION_SUMMARY) {
+            issue = issue.child(
+                text_action(
+                    t,
+                    "status-notification-settings",
+                    "In macOS prüfen",
+                    Action::OpenNotificationSettings,
+                )
+                .label("Mitteilungen in den Systemeinstellungen öffnen"),
+            );
+        }
+        lines.push(issue);
     }
-    if risk.stale {
-        lines.push(warning_line(
-            t,
-            "status-stale",
-            "Kalenderdaten sind veraltet.",
-            &WARNING,
-        ));
+    if !risk.account_issue && (risk.cache || risk.stale) {
+        let key = if risk.stale {
+            "status-stale"
+        } else {
+            "status-cache"
+        };
+        let message = match (risk.cache, state.health.title.as_str()) {
+            (true, "Kalenderdaten eventuell veraltet") => "Termine aus dem Zwischenspeicher",
+            (true, _) => "Termine aus dem Zwischenspeicher können veraltet sein.",
+            (false, _) => "Kalenderdaten sind veraltet.",
+        };
+        lines.push(warning_line(t, key, message, &WARNING));
     }
-    if state.agenda_coverage() == AgendaCoverage::Unknown {
+    if !risk.account_issue && state.agenda_coverage() == AgendaCoverage::Unknown {
         lines.push(warning_line(
             t,
             "status-unknown",
             "Kalenderdaten sind noch nicht bestätigt.",
             &WARNING,
         ));
-    } else if risk.coverage {
+    } else if risk.coverage && !risk.account_issue {
         lines.push(warning_line(
             t,
             "status-partial",
@@ -387,12 +399,47 @@ fn warning_line(t: &ui::Tok, key: &str, message: &str, def: &'static Icon) -> El
         )
 }
 
+/// The empty day's notice when failed accounts explain the gap: what is wrong, and the way out.
+///
+/// The expanded panel already carries the same line, so the notice yields to it.
+pub(super) fn account_notice(state: &State, t: &ui::Tok) -> Option<El> {
+    let message = state
+        .warnings
+        .status
+        .as_deref()
+        .filter(|message| settings_remedy(message) && !state.health_expanded)?;
+    Some(
+        warning_line(t, "agenda-accounts", &status_text(message), &WARNING).child(text_action(
+            t,
+            "agenda-accounts-settings",
+            "Konten prüfen",
+            Action::PerformHealth(HealthAction::OpenSettings),
+        )),
+    )
+}
+
 // ---------------------------------------------------------------------------------------------
 // Producer status copy
 // ---------------------------------------------------------------------------------------------
 
 /// The producer's one line for a lapsed sign-in. Every client reports it the same way.
 const AUTHORIZATION_REQUIRED: &str = "Google Calendar needs authorization. Reconnect in Settings.";
+const NOTIFICATION_SUMMARY: &str = "Notifications are off, so reminders only appear in the app.";
+
+// Before a reminder is due, the host may only know that permission isn't confirmed.
+fn notification_message(state: &State) -> Option<&str> {
+    state.warnings.notification.as_deref().or_else(|| {
+        state
+            .health
+            .schedule
+            .contains(NOTIFICATION_SUMMARY)
+            .then_some(NOTIFICATION_SUMMARY)
+    })
+}
+const DENIED: &str = "Notifications are turned off for Meeting Shield in System Settings.";
+const QUIET: &str = "Notifications use quiet delivery and may not appear onscreen.";
+const UNDECIDED: &str = "Meeting Shield is not allowed to show notifications yet.";
+const REFRESH_FAILED: &str = "A calendar refresh failed. Saved meetings are shown where available.";
 
 /// The tail of the producer's line when several accounts failed, with the count in front.
 const FAILED_ACCOUNTS_SUFFIX: &str =
@@ -411,23 +458,22 @@ pub(crate) fn failed_accounts(message: &str) -> Option<usize> {
 /// Any other status keeps the agenda's existing behaviour: a known message is translated and
 /// an unknown one stays visible, because it is the person's own screen, not a log.
 fn status_text(message: &str) -> String {
-    let Some(count) = failed_accounts(message) else {
-        return super::german_status(message).to_string();
-    };
-    let failed = match count {
-        1 => "Ein Kalenderkonto konnte nicht aktualisiert werden".to_string(),
-        count => format!("{count} Kalenderkonten konnten nicht aktualisiert werden"),
-    };
-    format!("{failed}. Gespeicherte Termine werden angezeigt, falls vorhanden.")
+    match (message, failed_accounts(message)) {
+        (AUTHORIZATION_REQUIRED, _) => "Anmeldung erforderlich".into(),
+        (REFRESH_FAILED, _) => "Kalender nicht aktuell".into(),
+        (_, Some(1)) => "1 Konto nicht aktuell".into(),
+        (_, Some(count)) => format!("{count} Konten nicht aktuell"),
+        _ => super::german_status(message).to_string(),
+    }
 }
 
 /// Whether only Settings can resolve this status.
 ///
 /// A lapsed sign-in and failed accounts are fixed per account, so the panel offers the route
 /// and never repeats the account's own diagnosis.
-fn settings_remedy(message: &str) -> bool {
+pub(crate) fn settings_remedy(message: &str) -> bool {
     message == AUTHORIZATION_REQUIRED
-        || message == "A calendar refresh failed. Saved meetings are shown where available."
+        || message == REFRESH_FAILED
         || failed_accounts(message).is_some()
 }
 
@@ -466,9 +512,7 @@ pub(crate) fn german(message: &str) -> &str {
         "Calendar refresh is unavailable." => "Kalender können derzeit nicht aktualisiert werden.",
         "Meetings come from the local cache." => "Es werden lokal gespeicherte Termine angezeigt.",
         "Cached meetings may be out of date." => "Gespeicherte Termine können veraltet sein.",
-        "Notifications are off, so reminders only appear in the app." => {
-            "Mitteilungen sind aus. Erinnerungen erscheinen nur in der App."
-        }
+        NOTIFICATION_SUMMARY => "Mitteilungen nicht bestätigt.",
         "A reminder could not be delivered by notification." => {
             "Eine Erinnerung konnte nicht zugestellt werden."
         }
@@ -476,11 +520,12 @@ pub(crate) fn german(message: &str) -> &str {
             "Lokale Einstellungen konnten nicht gelesen oder gespeichert werden."
         }
         "One connected account is paused." => "Ein verbundenes Konto ist pausiert.",
-        "Notifications are turned off for Meeting Shield in System Settings." => {
-            "Aktiviere Mitteilungen für Meeting Shield in den Systemeinstellungen."
-        }
-        "Meeting Shield is not allowed to show notifications yet." => {
-            "Meeting Shield darf noch keine Mitteilungen anzeigen."
+        DENIED => "Mitteilungen deaktiviert",
+        QUIET => "Mitteilungen nur leise",
+        UNDECIDED => "Mitteilungen noch nicht erlaubt",
+        "macOS refused the reminder notification." => "macOS hat eine Mitteilung abgelehnt.",
+        "macOS refused to remove a reminder notification." => {
+            "macOS konnte eine Mitteilung nicht entfernen."
         }
         "Notifications are currently unavailable." => "Mitteilungen sind derzeit nicht verfügbar.",
         "Notifications are not available for this copy of the app." => {
@@ -637,6 +682,34 @@ mod tests {
     use crate::state::{Effect, FallbackState, SettingsPane, Surface};
     use rune::{Env, Runtime};
 
+    #[test]
+    fn an_empty_day_names_the_failed_accounts_and_opens_their_settings() {
+        let mut state = fresh();
+        state.events.clear();
+        state.refresh();
+        state.warnings.agenda_coverage = AgendaCoverage::Partial;
+        state.warnings.status = Some(format!("2{FAILED_ACCOUNTS_SUFFIX}"));
+        let mut rt = Runtime::new(
+            state,
+            crate::ui::app_view,
+            Surface::Agenda.size(),
+            Env::new(false, 2.),
+        );
+        rt.frame(0.);
+        let shown: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(
+            shown.iter().any(|t| t == "2 Konten nicht aktuell"),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|t| t.contains("unvollständig")),
+            "{shown:?}"
+        );
+        rt.click("agenda-accounts-settings");
+        assert_eq!(rt.state.pane, SettingsPane::Calendars);
+        assert_eq!(rt.state.surface, Surface::Settings);
+    }
+
     /// The demo with a healthy, fresh, fully covered agenda.
     fn fresh() -> State {
         let mut state = crate::demo::state();
@@ -705,14 +778,31 @@ mod tests {
     fn a_clear_agenda_needs_no_warning() {
         let state = fresh();
         assert!(warning(&state).is_none(), "a protected agenda stays quiet");
-        let mut rt = panel(state);
-        rt.frame(0.0);
-        assert!(rt.find("status-warning").is_none());
-        assert!(
-            rt.find("health-diagnostics").is_some(),
-            "the panel still explains itself"
+        let mut open = state;
+        // Left open while a problem was there, then the problem went away.
+        open.health_expanded = true;
+        let mut rt = Runtime::new(
+            open,
+            crate::ui::app_view,
+            Surface::Agenda.size(),
+            Env::new(true, 2.),
         );
-        assert!(rt.find("health-refresh").is_some());
+        rt.frame(0.0);
+        for key in ["status-warning", "status-details", "health-diagnostics"] {
+            assert!(rt.find(key).is_none(), "{key} has nothing to say");
+        }
+        let shield = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("health-toggle"))
+                .map(|e| (e.role.to_string(), e.focusable))
+                .unwrap()
+        };
+        assert_eq!(shield(&rt), ("img".into(), false), "nothing to open");
+        rt.update(|s, _| s.warnings.persistence = true);
+        rt.frame(0.0);
+        assert!(rt.find("status-details").is_some());
+        assert_eq!(shield(&rt), ("button".into(), true));
     }
 
     #[test]
@@ -898,6 +988,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_cache_explains_the_source_and_warns_once() {
+        let mut rt = panel(crate::demo::stale_agenda());
+        rt.frame(0.);
+        let shown = texts(&rt).join(" ");
+        assert_eq!(shown.matches("veraltet").count(), 1, "{shown}");
+        assert!(shown.contains("Zwischenspeicher"));
+        for key in [
+            "health-refresh",
+            "health-open-settings",
+            "health-diagnostics",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        rt.update(|s, _| s.health.title = "Partly protected".into());
+        rt.frame(0.);
+        let shown = texts(&rt).join(" ");
+        assert_eq!(shown.matches("veraltet").count(), 1, "{shown}");
+        assert!(shown.contains("Zwischenspeicher"));
+    }
+
+    #[test]
     fn a_stale_fetch_is_named_separately_from_cached_meetings() {
         let mut state = fresh();
         state.warnings.fetched_at =
@@ -960,7 +1071,7 @@ mod tests {
             crate::agenda::german_status(
                 "Notifications are off, so reminders only appear in the app."
             ),
-            "Mitteilungen sind aus. Erinnerungen erscheinen nur in der App."
+            "Mitteilungen nicht bestätigt."
         );
         assert_eq!(
             crate::agenda::german_status(
@@ -998,6 +1109,71 @@ mod tests {
     }
 
     #[test]
+    fn quiet_delivery_and_refused_delivery_are_distinct_from_disabled_notifications() {
+        for (warning, expected, shortcut) in [
+            (QUIET, "nur leise", true),
+            (UNDECIDED, "noch nicht erlaubt", true),
+            (
+                "macOS refused the reminder notification.",
+                "abgelehnt",
+                false,
+            ),
+            (
+                "macOS refused to remove a reminder notification.",
+                "entfernen",
+                false,
+            ),
+        ] {
+            let mut state = fresh();
+            state.health.level = HealthLevel::Partial;
+            state.health.schedule = "A reminder could not be delivered by notification.".into();
+            state.warnings.notification = Some(warning.into());
+            let mut rt = panel(state);
+            rt.frame(0.);
+            let shown = texts(&rt).join(" ");
+            assert!(
+                shown.contains(expected)
+                    && !shown.contains("deaktiviert")
+                    && !shown.contains("zugestellt"),
+                "{shown}"
+            );
+            assert_eq!(rt.find("status-notification-settings").is_some(), shortcut);
+            assert!(rt.state.effects.is_empty());
+        }
+    }
+
+    #[test]
+    fn summary_alone_offers_a_check_without_claiming_denial() {
+        let mut state = fresh();
+        state.health.level = HealthLevel::Partial;
+        state.health.schedule = NOTIFICATION_SUMMARY.into();
+        let mut rt = panel(state);
+        rt.frame(0.);
+        let shown = texts(&rt).join(" ");
+        assert!(shown.contains("Mitteilungen nicht bestätigt"), "{shown}");
+        assert_eq!(shown.matches("Mitteilungen").count(), 1);
+        assert!(rt.find("status-notification-settings").is_some());
+        assert!(rt.find("health-open-settings").is_none());
+    }
+
+    #[test]
+    fn unavailable_notifications_are_not_denied() {
+        let mut state = fresh();
+        state.health.level = HealthLevel::Partial;
+        state.health.schedule =
+            "Notifications are off, so reminders only appear in the app.".into();
+        state.warnings.notification = Some("Notifications are currently unavailable.".into());
+        let mut rt = panel(state);
+        rt.frame(0.);
+        let shown = texts(&rt).join(" ");
+        assert!(
+            shown.contains("nicht verfügbar") && !shown.contains("sind aus"),
+            "{shown}"
+        );
+        assert!(rt.find("status-notification-settings").is_none());
+    }
+
+    #[test]
     fn failed_accounts_are_counted_in_german_and_routed_to_settings() {
         let mut state = fresh();
         state.warnings.status = Some(
@@ -1008,7 +1184,7 @@ mod tests {
         rt.frame(0.0);
         let shown = texts(&rt).join(" ");
         assert!(
-            shown.contains("2 Kalenderkonten konnten nicht aktualisiert werden"),
+            shown.contains("2 Konten nicht aktuell"),
             "the count survives in German: {shown}"
         );
         assert!(

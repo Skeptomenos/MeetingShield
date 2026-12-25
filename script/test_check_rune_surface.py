@@ -26,12 +26,16 @@ class SurfaceTests(unittest.TestCase):
             element("next-detail", 40, "text", "12:02–12:17 · in 2 Min."),
             element("presentation-mode", 80, "checkbox", "Präsentationsmodus"),
             element("new-event", 120, label="Neuer Termin"),
-            element("health-toggle", 200, label="Schutzdetails"),
+            element("health-toggle", 200, "img", "Schutz aktiv"),
             element("next-info", 0, label="Details zu Designrunde"),
         ]
         for i in [4, 8, 10, 11, 12]:
             self.nodes[i]["rect"][1] = 440
         self.nodes[9]["rect"][1] = 25
+        self.nodes[12]["focusable"] = False
+
+    def raise_a_problem(self):
+        self.nodes[12].update(role="button", label="Schutzdetails", focusable=True)
 
     def check(self):
         verify("agenda", dict(viewport=[340, 480], scale=1, elements=self.nodes), [340, 480])
@@ -39,6 +43,16 @@ class SurfaceTests(unittest.TestCase):
     def test_agenda_rejects_an_undersized_window(self):
         with self.assertRaisesRegex(ValueError, "340"):
             verify("agenda", dict(viewport=[340, 470], scale=1, elements=self.nodes), [340, 470])
+
+    def test_a_healthy_shield_opens_nothing(self):
+        self.check()
+        self.nodes[12]["focusable"] = True
+        with self.assertRaisesRegex(ValueError, "health-toggle"):
+            self.check()
+        self.nodes[12]["focusable"] = False
+        self.nodes.append(element("status-details", 0, "group"))
+        with self.assertRaisesRegex(ValueError, "without a problem"):
+            self.check()
 
     def test_coincident_buttons(self):
         self.nodes[4]["rect"] = self.nodes[3]["rect"]
@@ -95,6 +109,7 @@ class SurfaceTests(unittest.TestCase):
         warning["text"] = None
         warning["rect"] = [244, 50, 24, 24]
         self.nodes[5]["rect"][1] = 52
+        self.raise_a_problem()
         self.nodes.append(warning)
         tree = dict(viewport=[340, 480], scale=1, elements=self.nodes)
         verify("agenda-stale", tree, [340, 480])
@@ -109,6 +124,40 @@ class SurfaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "warning"):
             self.check()
 
+    def test_expanded_warning_rejects_partly_scrolled_out_meeting_and_actions(self):
+        warning = element("agenda/month-navigation/status-warning", 244, label="Status und Hinweise")
+        warning["rect"] = [244, 50, 24, 24]
+        self.nodes[5]["rect"][1] = 52
+        self.raise_a_problem()
+        scroll = element("agenda-scroll", 0, "group")
+        scroll.update(rect=[0, 0, 340, 440], clips=True, focusable=False, text=None)
+        details = element("agenda-scroll/status-details", 0, "group")
+        details.update(rect=[0, 80, 340, 80], focusable=False, text=None)
+        stale = element("agenda-scroll/status-details/status-stale", 0, "text", "Kalenderdaten veraltet")
+        stale["rect"][1] = 85
+        self.nodes.extend([warning, scroll, details, stale])
+        for key, x, label in [("health-refresh", 10, "Aktualisieren"),
+                              ("health-open-settings", 120, "Einstellungen")]:
+            button = element(f"agenda-scroll/status-details/{key}", x, label=label)
+            button["rect"][1] = 120
+            self.nodes.append(button)
+        for node in self.nodes:
+            if node["key"] in ("next-title", "next-join", "next-detail"):
+                node["path"] = "agenda-scroll/" + node["key"]
+                node["rect"][1] += 200
+        tree = dict(viewport=[340, 480], scale=1, elements=self.nodes)
+        verify("agenda-stale-expanded", tree, [340, 480])
+        for key in ("next-title", "next-join", "next-detail", "health-refresh", "health-open-settings"):
+            node = next(n for n in self.nodes if n["key"] == key)
+            with self.subTest(key=key):
+                # The centre stays visible, but the last point falls outside the scroll clip.
+                old_y = node["rect"][1]
+                node["rect"][1] = 421
+                details["rect"][3] = 370
+                with self.assertRaisesRegex(ValueError, f"{key}: clipped"):
+                    verify("agenda-stale-expanded", tree, [340, 480])
+                node["rect"][1] = old_y
+
     def test_today_heading_is_localized(self):
         self.nodes[0]["text"] = "Today, June 16"
         with self.assertRaisesRegex(ValueError, "agenda-heading"):
@@ -118,21 +167,16 @@ class SurfaceTests(unittest.TestCase):
 class AccountTests(unittest.TestCase):
     def setUp(self):
         self.nodes = [
-            element("pane-title", 0, "text", "Google-Konten"),
+            element("pane-title", 0, "text", "Kalender"),
             element("pane-calendars", 40, "tab", "Kalender"),
             element("pane-alerts", 80, "tab", "Erinnerungen"),
             element("pane-browser", 120, "tab", "Browser"),
             element("pane-general", 160, "tab", "Allgemein"),
-            element("client-7/client-7-add", 200, label="Konto hinzufügen"),
-            element("account-acct-work-name", 320, "text", "Studio"),
-            element("account-acct-work-email", 360, "text", "studio@example.com"),
-            element("account-acct-personal-name", 400, "text", "Persönlich"),
-            element("account-acct-personal-email", 440, "text", "privat@example.com"),
-            element("client-7/client-7-name", 480, "text", "Google-Client 1"),
-            element("client-7/client-7-renew", 520, label="JSON erneuern"),
-            element("import-desktop-json", 240, label="JSON hinzufügen"),
-            element("developer-toggle", 560, label="Client-ID eingeben"),
-            element("client-7/client-7-add/label", 200, "text", "+ Konto"),
+            element("client-7/account-acct-work-name", 320, "text", "Studio"),
+            element("client-7/account-acct-work-email", 360, "text", "studio@example.com"),
+            element("client-7/account-acct-personal-name", 400, "text", "Persönlich"),
+            element("client-7/account-acct-personal-email", 440, "text", "privat@example.com"),
+            element("add-toggle", 240, label="Hinzufügen"),
             element("settings-done", 280, label="Agenda"),
         ]
         group = element("client-7", 0, "group")
@@ -155,9 +199,9 @@ class AccountTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Team"):
             self.check()
 
-    def test_account_action_must_belong_to_client(self):
-        self.nodes[5]["path"] = "client-8/client-7-add"
-        with self.assertRaisesRegex(ValueError, "client-7-add"):
+    def test_account_must_belong_to_its_client(self):
+        self.nodes[5]["path"] = "client-8/account-acct-work-name"
+        with self.assertRaisesRegex(ValueError, "account-acct-work-name"):
             self.check()
 
     def test_manual_field_starts_closed(self):
@@ -165,33 +209,37 @@ class AccountTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "google-client-field"):
             self.check()
 
-    def test_disclosure_requires_empty_add_only_input_and_submit(self):
+    def test_add_panel_requires_an_empty_field_and_one_action_per_client(self):
         field = element("google-client-field", 300, "textbox", "OAuth-Desktop-Client-ID hinzufügen")
         field["text"] = ""
         submit = element("save-client-id", 500, label="Client hinzufügen")
-        tree = dict(viewport=[800, 560], scale=1, elements=[field, submit])
+        choose = element("import-desktop-json", 240, label="JSON-Datei wählen…")
+        connect = element("client-7-add", 200, label="Konto verbinden")
+        label = element("client-7-add/label", 200, "text", "Verbinden")
+        group = element("client-7", 0, "group")
+        group["focusable"] = False
+        nodes = [field, submit, choose, connect, label, group]
+        tree = dict(viewport=[800, 560], scale=1, elements=nodes)
         verify("settings-manual", tree, [800, 560])
-        field["text"] = "existing-client"
-        with self.assertRaisesRegex(ValueError, "google-client-field"):
-            verify("settings-manual", tree, [800, 560])
-        field["text"] = ""
-        submit["disabled"] = True
-        with self.assertRaisesRegex(ValueError, "save-client-id"):
-            verify("settings-manual", tree, [800, 560])
-
-    def test_short_label_does_not_replace_accessible_name(self):
-        self.nodes[5]["label"] = "+ Konto"
+        for node, name, value, error in [
+            (field, "text", "existing-client", "google-client-field"),
+            (submit, "disabled", True, "save-client-id"),
+            (connect, "disabled", True, "client-7-add"),
+            (connect, "label", "Verbinden", "client-7-add"),
+            (label, "text", "Google-Konto hinzufügen", "client-7-add"),
+        ]:
+            old = node.get(name)
+            node[name] = value
+            with self.assertRaisesRegex(ValueError, error):
+                verify("settings-manual", tree, [800, 560])
+            node[name] = old
+        nodes.remove(connect)
         with self.assertRaisesRegex(ValueError, "client-7-add"):
-            self.check()
+            verify("settings-manual", tree, [800, 560])
 
-    def test_short_label_is_painted(self):
-        self.nodes[14]["text"] = "Google-Konto hinzufügen"
-        with self.assertRaisesRegex(ValueError, "client-7-add"):
-            self.check()
-
-    def test_disabled_renew_is_rejected(self):
-        self.nodes[11]["disabled"] = True
-        with self.assertRaisesRegex(ValueError, "client-7-renew"):
+    def test_disabled_add_is_rejected(self):
+        self.nodes[9]["disabled"] = True
+        with self.assertRaisesRegex(ValueError, "add-toggle"):
             self.check()
 
     def test_settings_rejects_an_oversized_window(self):
@@ -211,7 +259,7 @@ class AccountTests(unittest.TestCase):
 
 
 class ClientScrollTests(unittest.TestCase):
-    def snapshot(self, offset):
+    def snapshot(self, offset, panel=False):
         nodes = []
 
         def add(path, y, role="group", label="", height=18):
@@ -220,19 +268,27 @@ class ClientScrollTests(unittest.TestCase):
             nodes.append(node)
 
         add("settings-scroll", 100 + offset, height=425)
-        add("settings-scroll/developer-toggle", 742, "button", "Client-ID eingeben")
+        for i, (key, role, label) in enumerate([
+            ("client-7-add", "button", "Konto verbinden"),
+            ("client-8-add", "button", "Konto verbinden"),
+            ("import-desktop-json", "button", "JSON-Datei wählen…"),
+            ("google-client-field", "textbox", "OAuth-Desktop-Client-ID hinzufügen"),
+            ("save-client-id", "button", "Client hinzufügen"),
+        ] if panel else []):
+            add(f"settings-scroll/{key}", 105 + i * 20, role, label)
+            nodes[-1]["focusable"] = True
+            if key == "google-client-field":
+                nodes[-1]["text"] = ""
+            if key.endswith("-add"):
+                add(f"settings-scroll/{key}/label", 105 + i * 20, "text", "Verbinden")
         for i, accounts in enumerate([
             [("work", "Studio", "studio"), ("team", "Atelier", "atelier")],
             [("personal", "Persönlich", "privat"), ("club", "Verein", "verein")],
         ]):
-            y = 110 + 320 * i
+            y = 110 + 320 * i + (110 if panel else 0)
             client = f"client-{i + 7}"
             group = f"settings-scroll/{client}"
             add(group, y, height=310)
-            add(f"{group}/{client}-name", y, "text", f"Google-Client {i + 1}")
-            add(f"{group}/{client}-add", y + 25, "button", "Konto hinzufügen")
-            add(f"{group}/{client}-add/label", y + 25, "text", "+ Konto")
-            add(f"{group}/{client}-renew", y + 50, "button", "JSON erneuern")
             for key, name, email in accounts:
                 y += 85
                 row = f"{group}/account-group-acct-{key}"
@@ -245,27 +301,32 @@ class ClientScrollTests(unittest.TestCase):
         return dict(viewport=[800, 560], scale=1, elements=nodes)
 
     def test_scrolling_must_reveal_both_clients(self):
-        check_client_groups([self.snapshot(0), self.snapshot(250)])
+        opened = self.snapshot(0, True)
+        check_client_groups([self.snapshot(0), opened, self.snapshot(360, True)])
         with self.assertRaisesRegex(ValueError, "never visible"):
-            check_client_groups([self.snapshot(0), self.snapshot(0)])
+            check_client_groups([self.snapshot(0), opened, opened])
 
     def test_wrong_owner_is_rejected(self):
-        tree = self.snapshot(250)
+        tree = self.snapshot(360, True)
         row = next(n for n in tree["elements"] if n["key"] == "account-group-acct-club")
         row["path"] = row["path"].replace("client-8", "client-7")
         with self.assertRaisesRegex(ValueError, "wrong accounts"):
-            check_client_groups([self.snapshot(0), tree])
+            check_client_groups([self.snapshot(0), self.snapshot(0, True), tree])
 
-    def test_disclosure_below_the_fold_must_be_reachable(self):
-        with self.assertRaisesRegex(ValueError, "developer-toggle"):
-            check_client_groups([self.snapshot(0), self.snapshot(200)])
+    def test_the_add_panel_must_make_the_page_scroll(self):
+        opened = self.snapshot(0, True)
+        with self.assertRaisesRegex(ValueError, "did not scroll"):
+            check_client_groups([self.snapshot(0), self.snapshot(360, True), self.snapshot(360, True)])
+        opened["elements"] = [n for n in opened["elements"] if n["key"] != "client-8-add"]
+        with self.assertRaisesRegex(ValueError, "client-8-add"):
+            check_client_groups([self.snapshot(0), opened, self.snapshot(360, True)])
 
     def test_shared_calendar_must_be_account_scoped(self):
-        tree = self.snapshot(250)
+        tree = self.snapshot(360, True)
         switch = next(n for n in tree["elements"] if n["key"] == "calendar-acct-club::primary-enabled")
         switch["key"] = "calendar-acct-team::primary-enabled"
         with self.assertRaisesRegex(ValueError, "verein@example.com"):
-            check_client_groups([self.snapshot(0), tree])
+            check_client_groups([self.snapshot(0), self.snapshot(0, True), tree])
 
 
 class CompactTests(unittest.TestCase):

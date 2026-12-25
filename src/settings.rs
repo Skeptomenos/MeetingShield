@@ -47,22 +47,24 @@ pub fn view(state: &State) -> El {
         .h_full()
         .child(sidebar(state, t))
         .child(page(state, &t));
+    // Whatever lies on top is the only thing that can be reached.
+    let overlay = if state.preview.is_alert() {
+        Some(preview_overlay(state))
+    } else {
+        dialogs(state, t)
+    };
     row()
         .key("settings")
         .w_full()
         .h_full()
         .fill(t.bg)
         .center()
-        .child(if state.preview.is_alert() {
+        .child(if overlay.is_some() {
             card.inert()
         } else {
             card
         })
-        .children(if state.preview.is_alert() {
-            Some(preview_overlay(state))
-        } else {
-            dialogs(state, t)
-        })
+        .children(overlay)
 }
 
 fn pane_key(pane: SettingsPane) -> String {
@@ -209,13 +211,15 @@ fn page(state: &State, t: &Tok) -> El {
         .min_w(0.)
         .px(40.)
         .py(32.)
-        .gap(24.)
+        .gap(16.0)
         .child(heading(state, *t));
     if state.warnings.persistence {
         page = page.child(recovery(*t));
     }
-    if let Some(status) = &state.warnings.status {
-        page = page.child(connect_warning(*t, sync_status(status)));
+    if let Some(status) = &state.warnings.status
+        && !(state.pane == SettingsPane::Calendars && explained_by_accounts(state, status))
+    {
+        page = page.child(connect_warning(*t, &sync_status(status)));
     }
     page.child(match state.pane {
         SettingsPane::Calendars => calendars::view(state, *t),
@@ -233,14 +237,10 @@ fn heading(state: &State, t: Tok) -> El {
         .grow(1.0)
         .min_w(0.0)
         .child(
-            text(if pane == SettingsPane::Calendars {
-                "Google-Konten"
-            } else {
-                tab_name(pane)
-            })
-            .key("pane-title")
-            .font(rune::TextStyle::new(30.0, 620.0).tracking(-1.2))
-            .color(t.text),
+            text(tab_name(pane))
+                .key("pane-title")
+                .font(rune::TextStyle::new(22.0, 600.0).tracking(-0.6))
+                .color(t.text),
         );
     let mut head = row()
         .key("heading")
@@ -252,13 +252,16 @@ fn heading(state: &State, t: Tok) -> El {
         .child(labels);
     match pane {
         SettingsPane::Calendars => {
-            head = head.child(controls::button(
-                t,
-                "import-desktop-json",
-                "JSON hinzufügen",
-                crate::ui::on(Action::ImportGoogleClientJson),
-                ButtonKind::Quiet,
-            ));
+            head = head.child(
+                controls::button(
+                    t,
+                    "add-toggle",
+                    "Hinzufügen",
+                    calendars::toggle_add,
+                    ButtonKind::Quiet,
+                )
+                .expanded(state.edit.manual_client_open),
+            );
         }
         SettingsPane::Alerts => {
             head = head.child(controls::button(
@@ -271,37 +274,41 @@ fn heading(state: &State, t: Tok) -> El {
                 ButtonKind::Quiet,
             ));
         }
-        SettingsPane::General => {
-            head = head.child(controls::button(
-                t,
-                "preview-menu",
-                "Menüvorschau",
-                |s: &mut State| {
-                    s.dispatch(Action::PreviewMenu);
-                },
-                ButtonKind::Quiet,
-            ));
-        }
-        SettingsPane::MenuBar => {}
+        SettingsPane::MenuBar | SettingsPane::General => {}
     }
     head
 }
 
 /// A connection problem, kept visible on every pane: it explains why no calendar can be
 /// fetched and which control starts a new sign-in.
-fn sync_status(message: &str) -> &str {
-    if crate::agenda::failed_accounts(message).is_some() {
-        return "Termine können veraltet sein. Prüfe unter „Kalender“ die betroffenen Konten.";
+fn sync_status(message: &str) -> String {
+    match crate::agenda::failed_accounts(message) {
+        Some(1) => return "1 Konto nicht aktuell. Öffne „Kalender“.".into(),
+        Some(count) => return format!("{count} Konten nicht aktuell. Öffne „Kalender“."),
+        None => {}
     }
     match message {
         "A calendar refresh failed. Saved meetings are shown where available."
         | "Calendar refresh is unavailable."
         | "Calendar sync is not available in this build."
         | "Some selected calendars could not be refreshed." => {
-            "Termine können veraltet sein. Prüfe unter „Kalender“ den Hinweis beim betroffenen Konto."
+            "Kalender nicht aktuell. Öffne „Kalender“.".into()
         }
-        _ => crate::agenda::german_status(message),
+        _ => crate::agenda::german_status(message).to_owned(),
     }
+}
+
+/// Whether the account rows below already name this problem and its fix.
+fn explained_by_accounts(state: &State, status: &str) -> bool {
+    // A status without a count speaks for one account. Fewer explained rows than failures
+    // means one is still unexplained, so the banner stays.
+    let failed = crate::agenda::failed_accounts(status).unwrap_or(1);
+    let explained = state
+        .accounts
+        .iter()
+        .filter(|account| account.enabled && state.diagnostics.failure(&account.id).is_some())
+        .count();
+    crate::agenda::settings_remedy(status) && explained >= failed.max(1)
 }
 
 fn connect_warning(t: Tok, message: &str) -> El {
@@ -326,46 +333,20 @@ fn connect_warning(t: Tok, message: &str) -> El {
 }
 
 fn recovery(t: Tok) -> El {
-    controls::section(
+    controls::group(
         t,
         "recovery",
-        "Speicherproblem",
-        [controls::card(
+        [controls::row_with(
             t,
-            "recovery-card",
-            [col()
-                .key("recovery-copy")
-                .w_full()
-                .px(space::S3)
-                .py(space::S2)
-                .gap(6.0)
-                .child(
-                    text("Einstellungen oder Erinnerungen konnten nicht gespeichert werden.")
-                        .font(type_::BODY)
-                        .color(t.text)
-                        .wrap(),
-                )
-                .child(
-                    text("Die Auswahl gilt für diese Sitzung. Beim Beenden können Änderungen verloren gehen.")
-                        .font(type_::LABEL)
-                        .color(t.text2)
-                        .wrap(),
-                )
-                .child(controls::button(
-                    t,
-                    "retry-persistence",
-                    "Erneut speichern",
-                    |s: &mut State| {
-                        s.dispatch(Action::RetryPersistence);
-                    },
-                    ButtonKind::Neutral,
-                ))
-                .child(
-                    text("Daten, Einstellungen und Konten bleiben erhalten. Keine neue Anmeldung nötig.")
-                        .font(type_::LABEL)
-                        .color(t.text2)
-                        .wrap(),
-                )],
+            "recovery-row",
+            "Änderungen sind nicht gespeichert.",
+            controls::button(
+                t,
+                "retry-persistence",
+                "Erneut speichern",
+                ui::on(Action::RetryPersistence),
+                ButtonKind::Neutral,
+            ),
         )],
     )
 }
@@ -395,107 +376,136 @@ fn account_title(state: &State, account: &crate::state::Account, identity: &str)
 
 /// A press belongs to one removal target, even when two dialogs look identical.
 fn dialogs(state: &State, t: Tok) -> Option<El> {
-    let (key, title, details, confirm_label, cancel, confirm) = if let Some(id) =
-        state.pending_client_removal()
-    {
-        let client = state.google_clients().into_iter().find(|c| c.id == id)?;
-        let name = calendars::client_title(&client);
-        (
-            format!("remove-client-actions-{}", client.instance),
-            "Client entfernen?",
-            format!(
-                "„{name}“ wird aus Meeting Shield entfernt. Deine Google-Konten bleiben unverändert."
-            ),
-            "Client entfernen",
-            Action::CancelRemoveGoogleClient,
-            Action::ConfirmRemoveGoogleClient {
-                client: client.id,
-                instance: client.instance,
+    if state.edit.pending_defaults {
+        return Some(dialog(
+            t,
+            "reset-actions".into(),
+            "Einstellungen zurücksetzen?",
+            "Auch alle Kalenderfilter. Deine Konten bleiben verbunden.".into(),
+            "Zurücksetzen",
+            |s| s.edit.pending_defaults = false,
+            |s| {
+                s.edit.pending_defaults = false;
+                s.dispatch(Action::RestoreDefaults);
             },
-        )
-    } else {
-        let account_id = state.pending_removal.as_ref()?;
-        let account = state.account(account_id)?;
-        let identity = account.display_identity();
-        let name = account_title(state, account, &identity);
-        let name = if identity == name || identity.starts_with(&format!("{name} · ")) {
-            identity
+        ));
+    }
+    let (key, title, details, confirm_label, cancel, confirm) =
+        if let Some(id) = state.pending_client_removal() {
+            let client = state.google_clients().into_iter().find(|c| c.id == id)?;
+            let name = calendars::client_title(&client);
+            (
+                format!("remove-client-actions-{}", client.instance),
+                "Client entfernen?",
+                format!("„{name}“ wird aus Meeting Shield entfernt."),
+                "Client entfernen",
+                Action::CancelRemoveGoogleClient,
+                Action::ConfirmRemoveGoogleClient {
+                    client: client.id,
+                    instance: client.instance,
+                },
+            )
         } else {
-            format!("{name} ({identity})")
+            let account_id = state.pending_removal.as_ref()?;
+            let account = state.account(account_id)?;
+            let identity = account.display_identity();
+            let name = account_title(state, account, &identity);
+            let name = if identity == name || identity.starts_with(&format!("{name} · ")) {
+                identity
+            } else {
+                format!("{name} ({identity})")
+            };
+            let details = format!(
+                "Keine Erinnerungen mehr für {name}. Deine Google-Kalender bleiben unverändert."
+            );
+            (
+                format!("remove-actions-{account_id}"),
+                "Konto entfernen?",
+                details,
+                "Konto entfernen",
+                Action::CancelRemoveAccount,
+                Action::ConfirmRemoveAccount,
+            )
         };
-        let details = format!(
-            "Meeting Shield erinnert dich nicht mehr an Termine von {name}. Deine Google-Kalender bleiben unverändert."
-        );
-        (
-            format!("remove-actions-{account_id}"),
-            "Konto entfernen?",
-            details,
-            "Konto entfernen",
-            Action::CancelRemoveAccount,
-            Action::ConfirmRemoveAccount,
-        )
-    };
+    Some(dialog(
+        t,
+        key,
+        title,
+        details,
+        confirm_label,
+        ui::on(cancel),
+        ui::on(confirm),
+    ))
+}
+
+fn dialog(
+    t: Tok,
+    key: String,
+    title: &str,
+    details: String,
+    confirm_label: &str,
+    cancel: impl Fn(&mut State) + 'static,
+    confirm: impl Fn(&mut State) + 'static,
+) -> El {
     let (w, h) = size::SETTINGS;
-    Some(
-        el().key("removal-scrim")
-            .absolute(0.0, 0.0)
-            .size(w, h)
-            .fill(rune::Color::BLACK.alpha(0.48))
-            .center()
-            .child(
-                col()
-                    .key("removal-dialog")
-                    .role("alertdialog")
-                    .label(title)
-                    .w(400.0)
-                    .gap(space::S3)
-                    .padding(space::S6)
-                    .fill(t.panel)
-                    .radius(18.0)
-                    .border(1.0, t.border)
-                    .shadow(14.0, 40.0, Color::BLACK.alpha(0.5))
-                    .child(
-                        text(title)
-                            .font(rune::TextStyle::new(16.0, 600.0))
-                            .color(t.text),
-                    )
-                    .child(
-                        col()
-                            .key("removal-details")
-                            .w_full()
-                            .max_h(180.)
-                            .scroll(rune::ScrollSpec::default())
-                            .child(
-                                text(details)
-                                    .w_full()
-                                    .font(type_::BODY)
-                                    .color(t.text2)
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .key(key)
-                            .w_full()
-                            .justify_end()
-                            .gap(space::S2)
-                            .child(controls::button(
-                                t,
-                                "cancel-remove",
-                                "Abbrechen",
-                                crate::ui::on(cancel),
-                                ButtonKind::Neutral,
-                            ))
-                            .child(controls::button(
-                                t,
-                                "confirm-remove",
-                                confirm_label,
-                                crate::ui::on(confirm),
-                                ButtonKind::Destructive,
-                            )),
-                    ),
-            ),
-    )
+    el().key("removal-scrim")
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .fill(rune::Color::BLACK.alpha(0.48))
+        .center()
+        .child(
+            col()
+                .key("removal-dialog")
+                .role("alertdialog")
+                .label(title)
+                .w(400.0)
+                .gap(space::S3)
+                .padding(space::S6)
+                .fill(t.panel)
+                .radius(18.0)
+                .border(1.0, t.border)
+                .shadow(14.0, 40.0, Color::BLACK.alpha(0.5))
+                .child(
+                    text(title)
+                        .font(rune::TextStyle::new(16.0, 600.0))
+                        .color(t.text),
+                )
+                .child(
+                    col()
+                        .key("removal-details")
+                        .w_full()
+                        .max_h(180.)
+                        .scroll(rune::ScrollSpec::default())
+                        .child(
+                            text(details)
+                                .w_full()
+                                .font(type_::BODY)
+                                .color(t.text2)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(key)
+                        .w_full()
+                        .justify_end()
+                        .gap(space::S2)
+                        .child(controls::button(
+                            t,
+                            "cancel-remove",
+                            "Abbrechen",
+                            cancel,
+                            ButtonKind::Neutral,
+                        ))
+                        .child(controls::button(
+                            t,
+                            "confirm-remove",
+                            confirm_label,
+                            confirm,
+                            ButtonKind::Destructive,
+                        )),
+                ),
+        )
 }
 
 fn preview_overlay(state: &State) -> El {
@@ -642,7 +652,7 @@ mod tests {
             text_of(&rt, "settings-title").as_deref(),
             Some("Meeting Shield")
         );
-        assert_eq!(text_of(&rt, "pane-title").as_deref(), Some("Google-Konten"));
+        assert_eq!(text_of(&rt, "pane-title").as_deref(), Some("Kalender"));
         let done = rt
             .elements()
             .into_iter()
@@ -715,8 +725,7 @@ mod tests {
         for key in [
             "pane-title",
             "pane-alerts",
-            &add,
-            "import-desktop-json",
+            "add-toggle",
             &format!("{personal}-enabled"),
             &format!("{personal}-options"),
             &format!("{work}-enabled"),
@@ -730,6 +739,11 @@ mod tests {
                 "{key} is below the fold on first paint: {rect:?} in {width}x{height}"
             );
         }
+        press(&mut rt, "add-toggle");
+        for key in [add.as_str(), "import-desktop-json", "save-client-id"] {
+            assert!(inside(rect_of(&rt, key), [248., 0., 512., height]), "{key}");
+        }
+        press(&mut rt, "add-toggle");
         press(&mut rt, &format!("{personal}-options"));
         for suffix in ["mode-0", "mode-1", "lead-0"] {
             let key = &format!("{personal}-{suffix}");
@@ -1075,7 +1089,7 @@ mod tests {
             });
             rt.frame(0.);
             assert!(rt.state.effects.is_empty());
-            press(&mut rt, "notifications-row");
+            press(&mut rt, "notifications-open");
             assert_eq!(
                 rt.state.effects,
                 vec![crate::state::Effect::OpenNotificationSettings]
@@ -1299,8 +1313,14 @@ mod tests {
         let clients = state.google_clients();
         let mut rt = runtime(state);
         rt.frame(0.);
-        let hint = |i: usize| text_of(&rt, &format!("client-{}-id", clients[i].instance));
-        assert_ne!(hint(0), hint(1));
+        // Only the removal dialog needs to tell clients apart beyond their name.
+        let title = |i: usize| calendars::client_title(&clients[i]);
+        assert!(title(0).contains("1234…"), "{}", title(0));
+        assert_ne!(
+            title(0).split_once('(').unwrap().1,
+            title(1).split_once('(').unwrap().1
+        );
+        assert!(!title(2).contains("private"));
         assert!(
             rt.elements().iter().all(|e| !e
                 .text
@@ -1363,53 +1383,125 @@ mod tests {
                     "switch inset: {right_inset}"
                 );
             }
-            for suffix in ["add", "renew"] {
-                let control = format!("{key}-{suffix}");
-                let rect = rect_of(&rt, &control);
-                assert!(inside(rect, group.rect), "{control}: {rect:?}");
-            }
         }
         assert!(rt.state.effects.is_empty());
     }
 
     #[test]
-    fn short_client_viewport_scrolls_between_manual_entry_and_first_renewal() {
+    fn the_add_panel_opens_in_view_from_the_end_of_a_long_list() {
         let mut state = State::default();
-        state.seed_google_clients_for_test(&["first", "second", "third", "fourth", "fifth"], &[]);
+        state.seed_google_clients_for_test(&["1", "2", "3", "4", "5", "6", "7", "8"], &[]);
         let clients = state.google_clients();
-        let first = format!("client-{}-renew", clients[0].instance);
+        let last = format!("client-{}-renew", clients[7].instance);
         let mut rt = Runtime::new(state, runtime_view, (800., 400.), Env::new(false, 1.));
         rt.frame(0.);
-        assert!(rect_of(&rt, "developer-toggle")[1] > 400.);
-        for (delta, key) in [(-1200., "developer-toggle"), (1200., first.as_str())] {
-            rt.wheel(490., 225., delta);
-            rt.frame(crate::testkit::FRAME);
-            rt.frame(0.5);
-            let rect = rect_of(&rt, key);
-            assert!(inside(rect, [248., 92., 512., 276.]), "{key}: {rect:?}");
-            if key == "developer-toggle" {
-                press(&mut rt, key);
-                rt.frame(0.5);
-                for id in ["google-client-field", "save-client-id"] {
-                    let field = rect_of(&rt, id);
-                    assert!(inside(field, [248., 92., 512., 276.]), "{id}: {field:?}");
-                }
-            }
-            assert!(inside(
-                rect_of(&rt, "import-desktop-json"),
-                [248., 32., 512., 36.]
-            ));
+        let list = [248., 80., 512., 288.];
+        assert!(!inside(rect_of(&rt, &last), list));
+        rt.wheel(490., 225., -1200.);
+        rt.frame(crate::testkit::FRAME);
+        rt.frame(0.5);
+        assert!(inside(rect_of(&rt, &last), list));
+        press(&mut rt, "add-toggle");
+        rt.frame(0.5);
+        for key in [
+            "import-desktop-json",
+            "google-client-field",
+            "save-client-id",
+        ] {
+            assert!(
+                inside(rect_of(&rt, key), list),
+                "{key}: {:?}",
+                rect_of(&rt, key)
+            );
         }
-        press(&mut rt, &first);
+        press(&mut rt, "add-toggle");
+        press(&mut rt, &last);
         assert_eq!(
             rt.state.last_action(),
             Some(&Action::ReimportGoogleClientJson {
-                client: "first".into(),
-                instance: clients[0].instance,
+                client: "8".into(),
+                instance: clients[7].instance,
             })
         );
         assert_eq!(rt.state.google_clients().len(), clients.len());
         assert!(rt.state.google_clients().iter().all(|c| !c.connecting));
+    }
+
+    #[test]
+    fn resetting_the_settings_asks_first_and_cancelling_changes_nothing() {
+        let mut state = crate::demo::state();
+        state.pane = SettingsPane::General;
+        state.settings.default_lead = 300;
+        state.effects.clear();
+        let accounts = state.accounts.len();
+        let mut rt = Runtime::new(state, runtime_view, size::SETTINGS, Env::new(false, 1.));
+        rt.frame(0.);
+        press(&mut rt, "restore-defaults");
+        assert_eq!(role_of(&rt, "removal-dialog"), "alertdialog");
+        assert_eq!(rt.state.settings.default_lead, 300);
+        press(&mut rt, "cancel-remove");
+        assert!(rt.find("confirm-remove").is_none());
+        assert_eq!(rt.state.settings.default_lead, 300);
+        assert!(rt.state.effects.is_empty());
+        press(&mut rt, "restore-defaults");
+        press(&mut rt, "confirm-remove");
+        assert_eq!(rt.state.settings.default_lead, 120);
+        assert_eq!(rt.state.accounts.len(), accounts);
+        assert!(!rt.state.edit.pending_defaults);
+    }
+
+    #[test]
+    fn only_one_confirmation_is_open_and_the_page_behind_it_is_out_of_reach() {
+        let mut state = shared_calendar_id();
+        state.seed_google_clients_for_test(&["studio", "empty"], &[("work", "studio")]);
+        let empty = state.google_clients()[1].clone();
+        let mut rt = runtime(state);
+        let open = |s: &State| {
+            [
+                s.edit.pending_defaults,
+                s.pending_removal.is_some(),
+                s.pending_client_removal().is_some(),
+            ]
+        };
+        let asks: [&dyn Fn(&mut State); 3] = [
+            &|s| s.ask_to_restore_defaults(),
+            &|s| {
+                s.dispatch(Action::RemoveAccount("work".into()));
+            },
+            &|s| {
+                s.dispatch(Action::RemoveGoogleClient {
+                    client: empty.id.clone(),
+                    instance: empty.instance,
+                });
+            },
+        ];
+        for first in 0..3 {
+            for second in 0..3 {
+                rt.update(|s, _| {
+                    asks[first](s);
+                    asks[second](s);
+                });
+                let mut only = [false; 3];
+                only[second] = true;
+                assert_eq!(open(&rt.state), only, "{first} then {second}");
+                rt.frame(0.5);
+                press(&mut rt, "cancel-remove");
+                rt.frame(0.5);
+                assert_eq!(open(&rt.state), [false; 3], "nothing waits underneath");
+                assert!(rt.find("confirm-remove").is_none());
+            }
+        }
+
+        let focusable = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .any(|e| e.key.as_deref() == Some(key) && e.focusable)
+        };
+        assert!(focusable(&rt, "add-toggle"));
+        rt.update(|s, _| s.ask_to_restore_defaults());
+        rt.frame(0.5);
+        assert!(!focusable(&rt, "add-toggle"), "the page is inert");
+        assert!(focusable(&rt, "cancel-remove"));
     }
 
     #[test]
@@ -1424,6 +1516,7 @@ mod tests {
         let key = format!("client-{}-renew", target.instance);
         let mut rt = runtime(state);
         rt.frame(0.);
+        press(&mut rt, "account-personal-options");
         press(&mut rt, &key);
         assert_eq!(
             rt.state.last_action(),
@@ -1530,7 +1623,7 @@ mod tests {
     fn client_import_is_available_before_configuration_without_global_sign_in() {
         let mut rt = runtime(State::default());
         rt.frame(0.);
-        assert_eq!(rt.find_all_by_role("button", "JSON hinzufügen").len(), 1);
+        assert_eq!(rt.find_all_by_role("button", "JSON-Datei wählen…").len(), 1);
         assert!(rt.find("add-account").is_none());
         assert!(rt.state.effects.is_empty());
     }
@@ -1545,22 +1638,17 @@ mod tests {
         let mut rt = Runtime::new(state, runtime_view, size::SETTINGS, Env::new(true, 1.0));
         rt.frame(0.0);
         let (width, height) = rt.viewport();
-        let buttons = rt.find_all_by_role("button", "JSON hinzufügen");
+        press(&mut rt, "add-toggle");
+        let buttons = rt.find_all_by_role("button", "JSON-Datei wählen…");
         assert_eq!(buttons.len(), 1);
         let [x, y, w, h] = buttons[0].rect;
         assert!(
             x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= width && y + h <= height,
             "JSON import clipped: {x},{y} {w}x{h} in {width}x{height}"
         );
-        let subtitle = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("pane-title"))
-            .unwrap()
-            .rect;
         assert!(
-            subtitle[0] + subtitle[2] <= x,
-            "subtitle overlaps JSON import"
+            y >= rect_of(&rt, "heading")[1] + rect_of(&rt, "heading")[3],
+            "the panel opens below the heading"
         );
         let before = rt.state.google_clients();
         press(&mut rt, "import-desktop-json");
@@ -1612,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_without_an_email_shows_a_safe_identity_and_status() {
+    fn an_account_without_an_email_shows_a_safe_identity() {
         let mut state = State::default();
         state.settings.has_client_configuration = true;
         let mut fresh = account("a");
@@ -1628,11 +1716,7 @@ mod tests {
             .filter_map(|element| element.text)
             .filter(|text| text.contains("Aktiv") || text.contains('·'))
             .collect();
-        assert_eq!(
-            subtitles,
-            vec![identity, "Aktiv".to_string()],
-            "a fresh account has a distinct identity and status"
-        );
+        assert_eq!(subtitles, vec![identity], "a fresh account has an identity");
     }
 
     #[test]
@@ -1643,7 +1727,7 @@ mod tests {
         state.refresh();
         let mut rt = runtime(state);
         rt.frame(0.0);
-        press(&mut rt, "developer-toggle");
+        press(&mut rt, "add-toggle");
         let field = rt
             .elements()
             .into_iter()
@@ -1665,7 +1749,7 @@ mod tests {
         state.refresh();
         let mut rt = runtime(state);
         rt.frame(0.0);
-        press(&mut rt, "developer-toggle");
+        press(&mut rt, "add-toggle");
         rt.update(|s, _| {
             s.edit.google_client_id = rune::TextEdit::new(String::from("typed-by-hand"))
         });
@@ -1683,7 +1767,7 @@ mod tests {
         state.refresh();
         let mut rt = runtime(state);
         rt.frame(0.0);
-        press(&mut rt, "developer-toggle");
+        press(&mut rt, "add-toggle");
         press(&mut rt, "save-client-id");
         assert_eq!(rt.state.google_clients(), before);
         assert!(rt.state.effects.is_empty());
@@ -1697,7 +1781,7 @@ mod tests {
         let original = state.google_clients().remove(0);
         let mut rt = runtime(state);
         rt.frame(0.0);
-        press(&mut rt, "developer-toggle");
+        press(&mut rt, "add-toggle");
         for (input, count) in [
             ("  ", 1),
             (" saved-client ", 1),
@@ -1722,7 +1806,7 @@ mod tests {
         let mut rt = runtime(State::default());
         rt.frame(0.0);
         assert!(rt.find("google-client-field").is_none());
-        press(&mut rt, "developer-toggle");
+        press(&mut rt, "add-toggle");
         let texts: Vec<String> = rt
             .elements()
             .into_iter()
@@ -1741,7 +1825,7 @@ mod tests {
             "{texts:?}"
         );
         assert!(
-            texts.iter().any(|text| text.contains("Client hinzufügen")),
+            rt.find_all_by_role("button", "Client hinzufügen").len() == 1,
             "the manual entry explicitly adds a client: {texts:?}"
         );
     }
@@ -1842,7 +1926,7 @@ mod tests {
             assert!(!copy.contains(id), "exposed account identifier {id}");
         }
         assert!(copy.contains(&format!(
-            "Termine von {}",
+            "Keine Erinnerungen mehr für {}",
             rt.state.accounts[1].display_identity()
         )));
     }
@@ -2005,6 +2089,43 @@ mod tests {
     }
 
     #[test]
+    fn the_calendars_pane_drops_the_banner_its_account_rows_already_explain() {
+        let mut state = crate::demo::multiclient();
+        state.diagnostics = Default::default();
+        state.pane = SettingsPane::Calendars;
+        state.warnings.status = Some(
+            "2 calendar accounts could not be refreshed. Saved meetings are shown where available."
+                .into(),
+        );
+        let accounts = [state.accounts[0].id.clone(), state.accounts[1].id.clone()];
+        let mut rt = runtime(state);
+        for account in accounts {
+            rt.frame(0.);
+            assert!(
+                rt.find("connect-warning").is_some(),
+                "a failed account has no explanation yet"
+            );
+            rt.update(|s, _| {
+                s.diagnostics.record(
+                    &account,
+                    None,
+                    Some(shield_engine::sync::Failure::Reconnect),
+                    1,
+                    None,
+                );
+            });
+        }
+        rt.frame(0.);
+        assert!(rt.find("connect-warning").is_none());
+        rt.update(|s, _| s.pane = SettingsPane::General);
+        rt.frame(0.);
+        assert_eq!(
+            text_of(&rt, "message").as_deref(),
+            Some("2 Konten nicht aktuell. Öffne „Kalender“.")
+        );
+    }
+
+    #[test]
     fn sync_warning_is_actionable_in_german_instead_of_the_generic_failure() {
         assert!(sync_status("2 calendar accounts could not be refreshed. Saved meetings are shown where available.").contains("Konten"));
         let mut state = State::default();
@@ -2015,7 +2136,7 @@ mod tests {
         let message = text_of(&rt, "message").unwrap();
         assert!(!message.contains(english));
         assert!(
-            message.contains("Konto") && message.contains("Kalender"),
+            message.contains("nicht aktuell") && message.contains("Kalender"),
             "{message}"
         );
     }

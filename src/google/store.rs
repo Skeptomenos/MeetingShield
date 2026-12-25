@@ -26,7 +26,10 @@
 //! at the same service decodes it: `{"tokens":[{"accessToken","refreshToken","expiresAt",
 //! "scope","tokenType","accountID","accountDisplayName"}]}`. `expiresAt` is seconds since
 //! 2001-01-01T00:00:00Z, because Swift's `JSONEncoder` writes `Date` that way.
-//! `refreshToken` is omitted when the account has none, which is Swift's `nil`.
+//! `refreshToken` is omitted when the account has none, which is Swift's `nil`, and an
+//! explicit `null` reads as none too: Swift's decoder reads `null` for its optional field as
+//! `nil`, and this store's own payload already writes explicit nulls for its other optional
+//! fields.
 //!
 //! One field is this build's own: `pendingLegacyItems`, the cleanup plan described below.
 //! It is omitted when empty, and Swift's `JSONDecoder` ignores keys it does not declare, so
@@ -737,7 +740,8 @@ struct Record {
     #[serde(
         rename = "refreshToken",
         default,
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_refresh"
     )]
     refresh: String,
     #[serde(
@@ -891,6 +895,17 @@ fn serialize_expiry<S: serde::Serializer>(unix: &i64, serializer: S) -> Result<S
 
 fn deserialize_expiry<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     unix_seconds(f64::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
+/// Swift's `refreshToken` is `String?`, so its decoder reads an explicit `null` as `nil`.
+///
+/// This build's payload writes explicit nulls for the other optional fields, so the same shape
+/// must read here. Only `null` and a string are accepted: any other value is not a payload
+/// this build understands, and is refused rather than guessed at.
+fn deserialize_refresh<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[cfg(test)]
@@ -2823,5 +2838,78 @@ mod tests {
         assert!(copy.has_secret());
         assert!(!Config::new(A.to_owned(), Some("  ".to_owned())).has_secret());
         assert!(!Config::new(A.to_owned(), None).has_secret());
+    }
+
+    // Swift's `GoogleOAuthToken.refreshToken` is `String?`, and its synthesized decoder reads
+    // an explicit `null` as `nil`. This build's own payload already writes explicit nulls for
+    // the two other optional fields, so the shape is one both decoders must accept. Rejecting
+    // it fails every load and every save: the inventory cannot be read, repaired or removed.
+    #[test]
+    fn an_explicitly_null_refresh_token_reads_as_no_refresh_token() {
+        for label in [
+            "the collection",
+            "a prior per-account item",
+            "the oldest single item",
+        ] {
+            let fake = FakeBytes::default();
+            let mut record = record_value("alice@example.com", "Alice");
+            record["refreshToken"] = Value::Null;
+            match label {
+                "the collection" => fake.seed(COLLECTION, &collection_payload(json!([record]))),
+                "a prior per-account item" => {
+                    fake.seed(
+                        PRIOR_INDEX,
+                        &json!({ "accountIDs": ["alice@example.com"] }).to_string(),
+                    );
+                    fake.seed(&prior_item("alice@example.com"), &record.to_string());
+                }
+                _ => fake.seed(PRIOR_SINGLE, &record.to_string()),
+            }
+            let store = store(&fake);
+
+            let tokens = store.load().expect("a payload Swift's own decoder accepts");
+            assert_eq!(tokens.len(), 1, "{label}: one credential");
+            assert_eq!(
+                tokens["alice@example.com"].refresh, "",
+                "{label}: no refresh token"
+            );
+            assert_eq!(
+                tokens["alice@example.com"].access, "access-alice@example.com",
+                "{label}: the credential is otherwise unchanged"
+            );
+
+            // The save path reads the collection it replaces, so the same payload must not
+            // block removal either.
+            store
+                .save(&BTreeMap::new())
+                .expect("the inventory is writable");
+            assert_eq!(
+                fake.text(COLLECTION).as_deref(),
+                Some(r#"{"tokens":[]}"#),
+                "{label}: the account can be removed"
+            );
+        }
+    }
+
+    // Only Swift's `nil` shape is tolerated. A refresh token that is not a string is still a
+    // payload this build cannot understand, and it must not be repaired by guessing.
+    #[test]
+    fn a_refresh_token_that_is_not_a_string_is_refused() {
+        let cases = [
+            ("a number", json!(42)),
+            ("an object", json!({ "secret": "refresh" })),
+            ("an array", json!(["refresh"])),
+        ];
+
+        for (label, value) in cases {
+            let fake = FakeBytes::default();
+            let mut record = record_value("alice@example.com", "Alice");
+            record["refreshToken"] = value;
+            fake.seed(COLLECTION, &collection_payload(json!([record])));
+            let before = fake.snapshot();
+
+            assert_storage_error(store(&fake).load());
+            assert_eq!(fake.snapshot(), before, "{label}: untouched");
+        }
     }
 }

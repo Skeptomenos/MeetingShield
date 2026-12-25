@@ -8,11 +8,12 @@ struct GoogleAccountCatalogIntegrityTests {
     @MainActor
     func firstLegacyRefreshReportsHealthyProtection() async throws {
         let marker = "legacy-first-refresh-\(UUID().uuidString)"
+        let domain = TestPreferences.domain("legacy-first-refresh")
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let defaults = try #require(UserDefaults(suiteName: marker))
-        defer { defaults.removePersistentDomain(forName: marker) }
-        let settings = AppSettingsStore(domainName: marker)
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = AppSettingsStore(domainName: domain)
         let cache = EventCacheStore(fileURL: directory.appending(path: "event-cache.json"))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]

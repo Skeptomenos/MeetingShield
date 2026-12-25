@@ -3068,8 +3068,8 @@ fn staggered_failed_clients_show_their_own_retry_not_the_host_wakeup() {
     assert_eq!(h.combined.next_refresh_at(), Some(first));
     for (id, deadline) in [(ALPHA, first), (BETA, second)] {
         let lines = crate::diagnostics::account_lines(&state, id);
-        let expected = format!("Nächster Versuch: {}", local_time(deadline).format("%H:%M"));
-        assert!(lines.last().unwrap().ends_with(&expected), "{lines:?}");
+        let expected = format!("Neuer Versuch um {}.", local_time(deadline).format("%H:%M"));
+        assert!(lines[0].ends_with(&expected), "{lines:?}");
     }
 }
 

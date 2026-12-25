@@ -26,7 +26,6 @@ SURFACES = {
         ("open-settings", "button", "Einstellungen"),
         ("presentation-mode", "checkbox", "Präsentationsmodus"),
         ("new-event", "button", "Neuer Termin"),
-        ("health-toggle", "button", "Schutzdetails"),
         ("agenda-refresh", "button", "Aktualisieren"),
     ],
     "alert": [
@@ -98,7 +97,7 @@ SURFACES = {
         ("fallback-close-1", "button", "Hinweis schließen"),
     ],
     "settings": [
-        ("pane-title", "text", "Google-Konten"),
+        ("pane-title", "text", "Kalender"),
         ("pane-calendars", "tab", "Kalender"),
         ("pane-alerts", "tab", "Erinnerungen"),
         (None, "tab", "Browser"),
@@ -108,42 +107,34 @@ SURFACES = {
         ("account-acct-work-email", "text", "studio@example.com"),
         ("account-acct-personal-name", "text", "Persönlich"),
         ("account-acct-personal-email", "text", "privat@example.com"),
-        ("import-desktop-json", "button", "JSON hinzufügen"),
-        ("developer-toggle", "button", "Client-ID eingeben"),
+        ("add-toggle", "button", "Hinzufügen"),
         *((None, "switch", label) for label in CALENDARS),
     ],
     "settings-manual": [
+        ("import-desktop-json", "button", "JSON-Datei wählen…"),
         ("google-client-field", "textbox", "OAuth-Desktop-Client-ID hinzufügen"),
         ("save-client-id", "button", "Client hinzufügen"),
     ],
-    "settings-disclosure": [("developer-toggle", "button", "Client-ID eingeben")],
 }
 
 
-def client_groups(nodes, count):
+def client_groups(nodes, count=None):
     groups = [n for n in nodes if (n.get("key") or "").startswith("client-")
               and n["key"][7:].isdigit() and n["role"] == "group"]
-    if len(groups) != count or len({n["key"] for n in groups}) != count:
-        raise ValueError(f"expected {count} distinct Google client groups")
+    if not groups or len(groups) != (count or len(groups)) or len({n["key"] for n in groups}) != len(groups):
+        raise ValueError(f"expected {count or 'some'} distinct Google client groups")
     return groups
-
-
-def client_controls(group, number):
-    key = group["key"]
-    return [(f"{key}-name", "text", f"Google-Client {number}"),
-            (f"{key}-add", "button", "Konto hinzufügen"),
-            (f"{key}-renew", "button", "JSON erneuern")]
 
 
 def check_add_label(button, paths):
     label = paths.get(button["path"] + "/label")
-    if not label or label.get("text") != "+ Konto" or label["opacity"] <= 0 or label["layerOpacity"] <= 0:
-        raise ValueError(f"{button['key']}: expected visible + Konto")
+    if not label or label.get("text") != "Verbinden" or label["opacity"] <= 0 or label["layerOpacity"] <= 0:
+        raise ValueError(f"{button['key']}: expected visible Verbinden")
     x, y, w, h = button["rect"]
     a, b, width, height = label["rect"]
     if not (width > 0 and height > 0 and x <= a and y <= b
             and a + width <= x + w + .02 and b + height <= y + h + .02):
-        raise ValueError(f"{button['key']}: clipped + Konto")
+        raise ValueError(f"{button['key']}: clipped Verbinden")
 
 
 def check_peers(elements, paths, width, height):
@@ -190,7 +181,8 @@ def check_snooze(elements, button, countdown):
 
 def verify(surface, tree, size):
     width, height = size
-    agenda = surface in ("agenda", "agenda-stale")
+    expanded = surface == "agenda-stale-expanded"
+    agenda = surface in ("agenda", "agenda-stale") or expanded
     design_size = [340, 480] if agenda else {"settings": [800, 560], "settings-manual": [800, 560]}.get(surface)
     if design_size and size != design_size:
         raise ValueError(f"{surface}: expected {design_size} pt, got {size}")
@@ -203,19 +195,28 @@ def verify(surface, tree, size):
     checks = SURFACES["agenda" if agenda else surface]
     if agenda:
         warnings = [n for n in elements if n.get("key") == "status-warning"]
-        if len(warnings) != int(surface == "agenda-stale"):
+        if len(warnings) != int(surface != "agenda"):
             raise ValueError(f"{surface}: unexpected month warning count: {len(warnings)}")
+        # Without a problem the shield is a sign, not a control that opens an empty panel.
+        checks = checks + [("health-toggle", "button", "Schutzdetails") if warnings
+                           else ("health-toggle", "img", "Schutz aktiv")]
+        if not warnings and any(n.get("key") == "status-details" for n in elements):
+            raise ValueError("status panel without a problem")
         if warnings:
             checks = checks + [("status-warning", "button", "Status und Hinweise")]
-    if surface in ("settings", "settings-disclosure"):
+        if expanded:
+            checks = checks + [("health-refresh", "button", "Aktualisieren"),
+                               ("health-open-settings", "button", "Einstellungen")]
+    if surface == "settings":
         if any(n.get("key") in ("google-client-field", "save-client-id") for n in elements):
             raise ValueError("google-client-field and submit must start closed")
-    if surface == "settings":
         group, = client_groups(elements, 1)
-        checks = checks + client_controls(group, 1)
+    if surface == "settings-manual":
+        checks = checks + [(f"{group['key']}-add", "button", "Konto verbinden")
+                           for group in client_groups(elements)]
     for key, role, expected in checks:
         action = role in ("button", "tab", "switch", "textbox", "checkbox")
-        field = "label" if action else "text"
+        field = "label" if action or role == "img" else "text"
         if key is None:
             matches = [node for node in elements if node.get(field) == expected and node["role"] == role]
             key = expected
@@ -226,7 +227,7 @@ def verify(surface, tree, size):
         node = matches[0]
         if key == "google-client-field" and node.get("text") != "":
             raise ValueError("google-client-field must start empty")
-        if surface == "settings" and key.startswith("client-") and not node["path"].startswith(group["path"] + "/"):
+        if surface == "settings" and key.startswith("account-") and not node["path"].startswith(group["path"] + "/"):
             raise ValueError(f"{key}: outside the client group")
         if key.endswith("-add"):
             check_add_label(node, paths)
@@ -242,6 +243,8 @@ def verify(surface, tree, size):
             raise ValueError(f"compact-timer: unexpected countdown {value!r}")
         if action and (not node["focusable"] or node.get("disabled")):
             raise ValueError(f"{key}: disabled or not focusable")
+        if role == "img" and node["focusable"]:
+            raise ValueError(f"{key}: must not take focus")
         x, y, w, h = node["rect"]
         bounds[key] = node["rect"]
         if role == "switch":
@@ -259,9 +262,9 @@ def verify(surface, tree, size):
             raise ValueError(f"{key}: clipped or empty bounds {node['rect']}")
         while node:
             left, top, wide, high = node["rect"]
-            if node.get("key") == "settings-scroll" and not (
+            if (node.get("key") in ("settings-scroll", "agenda-scroll") or (expanded and node.get("clips"))) and not (
                     left <= x and top <= y and x + w <= left + wide + .02 and y + h <= top + high + .02):
-                raise ValueError(f"{key}: clipped by settings-scroll")
+                raise ValueError(f"{key}: clipped by {node.get('key') or node['path']}")
             if (node["inert"] or node["opacity"] <= 0 or node["layerOpacity"] <= 0
                     or node["scale"] <= 0 or wide <= 0 or high <= 0
                     or not (left <= x + w / 2 <= left + wide
@@ -328,7 +331,7 @@ def verify(surface, tree, size):
             raise ValueError(f"unexpected agenda timing: {detail}")
         for node in elements:
             text = node.get("text") or ""
-            if any(word in text.lower() for word in ("veraltet", "unvollständig", "nicht aktuell",
+            if not expanded and any(word in text.lower() for word in ("veraltet", "unvollständig", "nicht aktuell",
                                                      "nicht bestätigt", "out of date", "cached meetings")):
                 raise ValueError("verbose warning on collapsed agenda")
             if any(value in text for value in ("@", "Team", "Projekte", "Familie", "Google Meet", "Zoom")):
@@ -394,7 +397,7 @@ def check_client_groups(trees):
                         if (n.get("key") or "").startswith("account-group-")]
             if accounts != [f"account-group-acct-{key}" for key, _, _ in owners[index]]:
                 raise ValueError(f"wrong accounts in {group['key']}: {accounts}")
-            required = client_controls(group, index + 1)
+            required = []
             for key, name, email in owners[index]:
                 calendar = f"{key}-primary" if key in ("work", "personal") else "primary"
                 required.extend([(f"account-acct-{key}-name", "text", name),
@@ -406,8 +409,6 @@ def check_client_groups(trees):
                 if len(matches) != 1:
                     raise ValueError(f"{group['key']}: expected one {role} {value}")
                 node = matches[0]
-                if key.endswith("-add"):
-                    check_add_label(node, paths)
                 if role != "text" and (not node["focusable"] or node.get("disabled")):
                     raise ValueError(f"unavailable control: {value}")
                 x, y, w, h = node["rect"]
@@ -424,9 +425,10 @@ def check_client_groups(trees):
                 for key, role, value in required:
                     if key not in visible:
                         raise ValueError(f"{group['key']}: never visible after scrolling: {value}")
-    if positions[-1] >= positions[0]:
+    # At rest every account fits. The open add panel is what makes the page scroll.
+    if len(positions) != 3 or positions[2] >= positions[1]:
         raise ValueError("Settings content did not scroll")
-    verify("settings-disclosure", trees[-1], [800, 560])
+    verify("settings-manual", trees[1], [800, 560])
 
 
 if __name__ == "__main__":

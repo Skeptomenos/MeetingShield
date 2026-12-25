@@ -319,7 +319,7 @@ struct PersistenceRecoveryStatusTests {
     @MainActor
     func settingsSynchronizationFailureIsNotSuccess() throws {
         try #require(geteuid() != 0, "AnyUser write denial requires a non-root process.")
-        let fixture = PreferencesFixture()
+        let fixture = PreferencesFixture(domain: TestPreferences.fixedDomain("PersistenceRecoveryStatusTests"))
         defer { fixture.cleanup() }
         var baseline = AppSettingsSnapshot.defaults
         baseline.defaultLeadTime = 600
@@ -546,7 +546,7 @@ struct PersistenceRecoveryStatusTests {
 
     @MainActor
     private struct PreferencesFixture {
-        let domain = "PersistenceRecoveryStatusTests.\(UUID().uuidString)"
+        var domain = TestPreferences.domain("PersistenceRecoveryStatusTests")
         var preferences: SettingsPreferences { SettingsPreferences(domainName: domain) }
 
         func replace(_ value: CFPropertyList) throws {

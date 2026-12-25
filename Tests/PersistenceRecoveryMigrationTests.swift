@@ -108,7 +108,7 @@ struct PersistenceRecoveryMigrationTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldPersistenceRecoveryMigrationTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldPersistenceRecoveryMigrationTests")
             settings = AppSettingsStore(domainName: domain)
             settings.update {
                 $0.defaultLeadTime = 120

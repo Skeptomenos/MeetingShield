@@ -27,6 +27,28 @@ pub struct Window {
     pub end: i64,
 }
 
+/// Closed categories only: provider text never crosses this boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OAuthFailure {
+    InvalidRequest,
+    /// Request context only; this does not establish why Google rejected it.
+    InvalidRequestWithoutSecret,
+    Malformed,
+    MissingScope,
+    MissingField,
+    Rejected,
+    TooLarge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarFailure {
+    Page,
+    Identity,
+    Fields,
+    Date,
+    EmptyCatalogue,
+}
+
 /// Why one account's refresh did not produce a snapshot.
 ///
 /// The classes a host shows a person must tell apart are separate values: a peer
@@ -37,6 +59,19 @@ pub struct Window {
 /// response, and never has to guess a status from a coarse class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
+    OAuth {
+        status: Option<u16>,
+        reason: OAuthFailure,
+    },
+    CalendarPayload {
+        status: Option<u16>,
+        events: bool,
+    },
+    /// The parser receives a body only. Never infer a successful HTTP status.
+    CalendarData {
+        events: bool,
+        reason: CalendarFailure,
+    },
     /// No route to the peer. The request never left this machine or found no network.
     Offline,
     /// The peer could not serve the read. Kept for callers that predate [`Failure::Http`].
@@ -138,7 +173,10 @@ impl Job {
             let result = google::calendars(transport, account).and_then(|calendars| {
                 // No catalogue is not evidence that the person deselected every calendar.
                 if calendars.is_empty() {
-                    return Err(Failure::InvalidResponse);
+                    return Err(Failure::CalendarData {
+                        events: false,
+                        reason: CalendarFailure::EmptyCatalogue,
+                    });
                 }
                 let events = calendars
                     .iter()

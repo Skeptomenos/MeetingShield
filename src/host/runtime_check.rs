@@ -75,8 +75,9 @@ impl Journey {
         later.end = later.start + chrono::Duration::minutes(20);
         events.push(later);
         state.events = events;
-        state.settings.browser.browser = BrowserKind::SystemDefault;
-        state.settings.browser.profile = None;
+        // Only a launch with a warning shows the strip, so the chosen profile is missing.
+        state.settings.browser.browser = BrowserKind::Chrome;
+        state.settings.browser.profile = Some("missing-profile".into());
         state.refresh();
         let target = state
             .alert
@@ -128,7 +129,7 @@ impl Journey {
             .iter()
             .filter(|line| line.starts_with("open "))
             .collect::<Vec<_>>()
-            != [&format!("open {url}")]
+            != [&format!("open -b com.google.Chrome {url}")]
         {
             return Err("wrong recorded launch");
         }
@@ -183,7 +184,13 @@ impl Journey {
                     }
                     if !shown.strip || shown.alert != overlap || (overlap && !shown.above) {
                         if self.strip_seen || age > 3000 {
-                            return Err("strip visibility or stacking");
+                            return Err(if !shown.strip {
+                                "strip not on screen"
+                            } else if shown.alert != overlap {
+                                "unexpected shield with strip"
+                            } else {
+                                "strip behind shield"
+                            });
                         }
                         return Ok(false);
                     }
@@ -284,7 +291,9 @@ fn run(name: &'static str) -> Check<()> {
     let journey = Journey::new(name, &mut state)?;
     let mut spec = super::app_spec(Surface::Alert, &[]);
     spec.poll = Some(poll);
-    let app = spec.with_state(state).windowless();
+    // Match the production accessory policy without installing its services.
+    // A regular app gets default reopen/activation handling for the hidden primary.
+    let app = spec.with_state(state).accessory().windowless();
     let handle = app.handle();
     let wake = handle.clone();
     DRIVER.replace(Some(Driver {
@@ -371,10 +380,25 @@ fn escape(_: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     true
 }
 
+fn scripted(mut spec: rune::SharedWindowSpec<State>) -> rune::SharedWindowSpec<State> {
+    // The scenario owns all actions. Consume pointer/gesture input here, not
+    // via click-through (which would send clicks to unrelated applications).
+    // Keys still reach the Escape abort hook; lifecycle events pass through.
+    spec.on_key_capture = Some(escape);
+    spec.on_window_event(|_, event, _| {
+        event.is_consumable() && !matches!(event, rune::WindowEvent::Key(_))
+    })
+}
+
 impl Driver {
     fn turn(&mut self, state: &mut State) -> Check<bool> {
         let ms = self.start.elapsed().as_millis() as i64;
         if !state.effects.is_empty() || state.alert.confirming_dismiss {
+            eprintln!(
+                "runtime check: ms={ms} effects={} confirming_dismiss={}",
+                state.effects.len(),
+                state.alert.confirming_dismiss
+            );
             return Err("unexpected interaction");
         }
         state.advance(self.noon + chrono::Duration::milliseconds(ms));
@@ -382,7 +406,17 @@ impl Driver {
         let mut shown = observe(self.alert.as_ref(), self.strip.as_ref())?;
         shown.later = LATER_DRAWN.get();
         shown.closing = !self.closing.is_empty();
-        if self.journey.step(state, ms, shown)? {
+        let complete = self.journey.step(state, ms, shown).inspect_err(|_| {
+            eprintln!("runtime check: ms={ms} age_ms={} launches={} shield={} strip={} above={} closing={}",
+                ms - self.journey.last_open, self.journey.launches, shown.alert, shown.strip, shown.above, shown.closing);
+            for (name, handle) in [("shield", &self.alert), ("strip", &self.strip)] {
+                if let Some(handle) = handle {
+                    eprintln!("runtime check: {name} ready={} numbered={} minimized={:?}",
+                        handle.is_ready(), handle.window_number().is_some(), handle.is_minimized());
+                }
+            }
+        })?;
+        if complete {
             return Ok(self.closing.is_empty());
         }
         // All launch effects ran against DemoServices. Drop persistence, sound
@@ -405,8 +439,7 @@ impl Driver {
             let displays = rune::displays();
             let display = overlays::strip_display(&displays).ok_or("no display")?;
             if desired.alert && self.alert.is_none() {
-                let mut spec = overlays::alert_spec(0, display, false);
-                spec.on_key_capture = Some(escape);
+                let mut spec = scripted(overlays::alert_spec(0, display, false));
                 spec.view = |state, _| {
                     LATER_DRAWN.set(state.alerting().iter().any(|e| e.id == LATER));
                     meeting_shield::alerts::fullscreen(state)
@@ -414,8 +447,7 @@ impl Driver {
                 self.alert = Some(self.app.open_shared_window(spec));
             }
             if desired.strip && self.strip.is_none() {
-                let mut spec = overlays::strip_spec(display);
-                spec.on_key_capture = Some(escape);
+                let spec = scripted(overlays::strip_spec(display));
                 self.strip = Some(self.app.open_shared_window(spec));
             }
         }
@@ -547,10 +579,49 @@ mod tests {
     }
 
     #[test]
+    fn scripted_windows_consume_pointer_presses_without_clicking_through() {
+        let display = rune::Display {
+            id: None,
+            name: None,
+            position: (0, 0),
+            size: (1440, 900),
+            scale: 1.,
+            primary: true,
+        };
+        let mut state = demo::timeline();
+        for spec in [
+            overlays::alert_spec(0, &display, false),
+            overlays::strip_spec(&display),
+        ] {
+            let spec = scripted(spec);
+            assert!(!spec.options.click_through);
+            let capture = spec
+                .on_window_event
+                .expect("external input reaches scripted controls");
+            let mut tx = rune::Tx::default();
+            for pressed in [true, false] {
+                let event = rune::WindowEvent::PointerButton {
+                    button: rune::PointerButton::Primary,
+                    pressed,
+                    position: Some((20., 20.)),
+                    mods: Default::default(),
+                };
+                assert!(capture(&mut state, &event, &mut tx));
+            }
+            assert!(!capture(
+                &mut state,
+                &rune::WindowEvent::Focused(false),
+                &mut tx
+            ));
+            assert!(spec.on_key_capture.is_some());
+        }
+    }
+
+    #[test]
     fn no_pass_for_a_missing_strip_wrong_order_or_missing_later_alert() {
         for (case, expected) in [
-            ("hidden", "strip visibility or stacking"),
-            ("behind", "strip visibility or stacking"),
+            ("hidden", "strip not on screen"),
+            ("behind", "strip behind shield"),
             ("early", "early or unseen timeout"),
             ("missing", "native lifecycle deadline"),
             ("gap", "remaining alert disappeared"),
@@ -565,6 +636,29 @@ mod tests {
                 _ => {}
             });
             assert_eq!(result, Err(expected), "{case}");
+        }
+    }
+
+    #[test]
+    fn one_missing_or_misordered_sample_after_reopen_is_fatal() {
+        for name in ["reopen", "overlap"] {
+            let result = drive(name, &mut demo::timeline(), |ms, _, shown| {
+                if ms == 8000 {
+                    if name == "reopen" {
+                        shown.strip = false;
+                    } else {
+                        shown.above = false;
+                    }
+                }
+            });
+            assert_eq!(
+                result,
+                Err(if name == "reopen" {
+                    "strip not on screen"
+                } else {
+                    "strip behind shield"
+                })
+            );
         }
     }
 

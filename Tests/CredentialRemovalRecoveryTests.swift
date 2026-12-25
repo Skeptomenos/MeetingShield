@@ -147,7 +147,7 @@ struct CredentialRemovalRecoveryTests {
         let legacy = try fixture.seedLegacyToken()
         fixture.keychain.setFailures(legacyDeletion: true)
         var added = fixture.token
-        added.accountID = "synthetic-other-\(fixture.domain)@example.invalid"
+        added.accountID = "synthetic-other-\(fixture.marker)@example.invalid"
         added.accessToken = "synthetic-other-access"
         try fixture.client.saveToken(added)
         fixture.keychain.setFailures(legacyDeletion: true, collectionRead: true)
@@ -233,7 +233,8 @@ struct CredentialRemovalRecoveryTests {
 
     @MainActor
     private final class Fixture {
-        let domain: String
+        let marker: String
+        let domain = TestPreferences.domain("CredentialRemovalRecoveryTests")
         let directory: URL
         let now: Date
         let accountID: String
@@ -268,7 +269,7 @@ struct CredentialRemovalRecoveryTests {
             configuration.protocolClasses = [CredentialRemovalHeldCatalogProtocol.self, StubURLProtocol.self]
             configuration.httpAdditionalHeaders = ["X-MeetingShield-Removal-Test": marker]
             let session = URLSession(configuration: configuration)
-            self.domain = marker
+            self.marker = marker
             self.directory = directory
             self.now = now
             self.accountID = accountID
@@ -278,7 +279,7 @@ struct CredentialRemovalRecoveryTests {
             self.token = token
             self.keychain = keychain
             self.session = session
-            self.settings = AppSettingsStore(domainName: marker)
+            self.settings = AppSettingsStore(domainName: domain)
             self.cache = EventCacheStore(fileURL: directory.appending(path: "event-cache.json"))
             self.client = GoogleOAuthClient(
                 configuration: GoogleOAuthConfiguration(clientID: "synthetic-client-\(marker)"),
@@ -378,15 +379,15 @@ struct CredentialRemovalRecoveryTests {
         func holdNextCatalog() -> CredentialRemovalHeldCatalog {
             let body = Data("{\"items\":[{\"id\":\"\(sourceCalendarID)\",\"summary\":\"Synthetic removal calendar\",\"primary\":true,\"selected\":true,\"accessRole\":\"reader\"}]}".utf8)
             let hold = CredentialRemovalHeldCatalog(body: body)
-            CredentialRemovalHeldCatalogProtocol.install(hold, marker: domain)
+            CredentialRemovalHeldCatalogProtocol.install(hold, marker: marker)
             return hold
         }
 
         func cleanup() {
-            CredentialRemovalHeldCatalogProtocol.remove(marker: domain)
+            CredentialRemovalHeldCatalogProtocol.remove(marker: marker)
             session.invalidateAndCancel()
             #expect(StubURLProtocol.unmatched.filter {
-                $0.value(forHTTPHeaderField: "X-MeetingShield-Removal-Test") == domain
+                $0.value(forHTTPHeaderField: "X-MeetingShield-Removal-Test") == marker
             }.isEmpty)
             UserDefaults.standard.removePersistentDomain(forName: domain)
             #expect(SettingsPreferences(domainName: domain).read() == nil)

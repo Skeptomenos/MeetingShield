@@ -30,8 +30,16 @@ fn shift_button(forward: bool, t: &ui::Tok) -> El {
         .center()
         .radius(6.0)
         .motion(rune::tok::motion::SNAPPY)
-        .on_press(ui::on(action))
+        .on_press(show(action))
         .child(rune::icon(symbol, 14.0).color(t.text))
+}
+
+/// Shows another day from its first meeting, wherever the previous day was scrolled to.
+fn show(action: Action) -> impl Fn(&mut State, &mut rune::Tx) + 'static {
+    move |state, tx| {
+        state.dispatch(action.clone());
+        tx.scroll_to_instant("agenda-scroll", 0., 0.);
+    }
 }
 
 const MONTHS: [&str; 12] = [
@@ -122,7 +130,7 @@ fn navigation(state: &State, selected: NaiveDate) -> El {
                 .focusable(true)
                 .tab_always(true)
                 .press_on_return()
-                .on_press(ui::on(Action::ShowToday))
+                .on_press(show(Action::ShowToday))
                 .px(7.0)
                 .h(24.0)
                 .center()
@@ -224,7 +232,7 @@ fn day_cell(t: &ui::Tok, today: NaiveDate, selected: NaiveDate, date: NaiveDate,
         .focusable(true)
         .tab_always(true)
         .press_on_return()
-        .on_press(ui::on(Action::SelectAgendaDay(date)))
+        .on_press(show(Action::SelectAgendaDay(date)))
         .size(27.0, 27.0)
         .center()
         .radius(13.5)

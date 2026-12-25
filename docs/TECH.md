@@ -5,7 +5,7 @@
 Orbit v6 uses three native window roles with shared application state:
 
 - **Agenda:** target a transient 340 × 480 pt German panel anchored to the menu bar item when available. Escape or loss of focus closes it. Choosing a day filters loaded occurrences locally. It does not extend the sync range. An empty day outside coverage says nothing about availability.
-- **Settings:** an 800 × 560 pt window with a fixed sidebar and heading above scrolling content. **Google-Konten** groups calendars by account. Keep selections keyed by account and calendar ID even when names match. **Allgemein → Links öffnen** offers **Browserprofil** for Chrome.
+- **Settings:** an 800 × 560 pt window with a fixed sidebar and heading above scrolling content. **Kalender** shows one card per account with its calendars. A problem and its fix appear on the card. Rare actions sit in the account or calendar options. **Hinzufügen** opens one panel for sign-in, JSON import and client IDs. Keep selections keyed by account and calendar ID even when names match. **Browser** offers **Browserprofil** for Chrome.
 - **Shield:** the host creates an overlay per display with shared reminders. A three-second hold dismisses the selected occurrence. A short press offers confirmation. The compact demo uses the same alert surface at a smaller size.
 
 Shield layout target: center the clock, meeting title and button group horizontally at 50% of the full window width. Place the transparent day agenda toward the right only when it fits without overlap or shifting the main controls. Use no divider. Cap the agenda at 340 × 640 pt. Long days scroll and open near **Jetzt**. Only rows matching active reminders switch the alert. Keep overlap navigation when the agenda is hidden or misses a reminder.
@@ -14,7 +14,7 @@ Meeting countdowns omit seconds in the tray, Orbit, Agenda and Compact. The tray
 
 The engine requests at least the full local day alongside the visibility window, lookback and minimum protection horizon. It uses consecutive local midnights so the day can span 23 or 25 hours across daylight saving transitions. The agenda uses loaded events intersecting that day from selected calendars on enabled accounts. Historical and parallel agenda-only events provide context without becoming alerts. The requested range does not guarantee complete history. Keep coverage warnings visible.
 
-**Ton** offers Glocke, Impuls and Aus. When enabled, repetition can be off, every 15 or 30 seconds, or before the start. **Mitteilungen erlauben** requests macOS notification settings only on an explicit production action outside preview. Permission remains under macOS control.
+**Ton** offers Glocke, Impuls and Aus. When enabled, repetition can be off, every 15 or 30 seconds, or before the start. **Mitteilungen → Öffnen…** opens the macOS notification settings only on an explicit production action outside preview. Permission remains under macOS control.
 
 Rune keeps the alert active after a failed launch or missing Chrome profile. **Bei Fehler nachfragen** defaults on and offers retry or an explicit one-time system-browser launch for the current occurrence. Turning it off suppresses the prompt while retaining the warning. Neither setting authorizes automatic fallback.
 
@@ -28,9 +28,9 @@ Target launch behavior: `script/build_and_run.sh` builds and launches Rune by de
 
 Login stays quiet when the menu bar item is available. If tray setup fails, request Settings on the first poll. Finder reopen brings Settings forward even when already open. Defer focus while a Shield, join strip or browser recovery needs attention. Native close, tray navigation and reopen clear preview state so normal actions resume.
 
-The agenda status action **Diagnoseexport …** opens **Allgemein** without starting a save. Only **Anonymen Bericht sichern…** opens the local save dialog. Cancelling leaves no report.
+The agenda shows its status panel only while there is a problem. **Diagnoseexport …** opens **Allgemein** without starting a save. Only **Anonymer Diagnosebericht → Sichern…** opens the local save dialog. Cancelling leaves no report.
 
-Each enabled account shows its own last successful refresh in local time or **Noch nie**. Failures retain that time and show a German remedy, HTTP status and retry time when available. Paused accounts show **Aktualisierung pausiert**.
+The account options show the last successful refresh in local time, or **Noch nie aktualisiert**. A failure keeps that time and shows a short German text on the card, with one fix button where a press helps. HTTP and OAuth details stay in the log and the diagnostic export.
 
 Recovery and authentication log fixed operation and result codes. Refresh records add HTTP status, failure count and retry presence. The anonymous report includes issue flags and coarse success ages for enabled accounts. Exclude exact timestamps, identifiers, credentials, URLs, paths, request or response content and meeting details.
 
@@ -38,9 +38,17 @@ Recovery and authentication log fixed operation and result codes. Refresh record
 
 Show the next meeting’s title, time, countdown and **Beitreten** action together. Use a colored calendar dot with source details on demand. Place **Heute** in the date navigation. When attention is needed, show one orange warning beside the month. Opening it reveals status and remedies. Give each toolbar icon a German hover label.
 
+### Calendar refresh
+
+Use the calendar override or summary when available, otherwise **Kalender**. Never display the ID as a fallback. An explicit timestamp offset takes precedence. Accept an offsetless event time only when its IANA zone resolves to one instant. Reject invalid dates, unknown zones, daylight-saving gaps and repeated local times without an offset. Missing or null `items` and malformed rows cannot establish empty coverage.
+
+After a failed refresh, keep known meetings and **Beitreten** visible. Mark today’s coverage as unconfirmed or partial when the last fetch no longer covers it. Reserve the range warning for dates outside the requested window. Consolidate duplicate status messages and keep remedies accessible.
+
+Use allowlisted diagnosis codes for OAuth, calendar-list and event failures, including malformed payloads, identity and date errors. Include a valid HTTP status only when available. HTTP success alone does not establish usable data. Never copy provider messages or payloads into diagnostics.
+
 ### Google desktop clients
 
-In **Google-Konten → JSON hinzufügen**, choose a Google OAuth **Desktop app** export. Select **+ Konto** on the intended client to start sign-in. **JSON erneuern** requires the selected client’s ID. Cancellation, invalid JSON or a mismatched ID leaves existing clients intact. Expand **Client-ID eingeben** for manual setup. This field only adds a public ID. Blank input leaves saved clients unchanged.
+In **Kalender → Hinzufügen → JSON-Datei wählen…**, choose a Google OAuth **Desktop app** export. Select **Verbinden** on the intended client to start sign-in. **JSON erneuern** requires the selected client’s ID. Cancellation, invalid JSON or a mismatched ID leaves existing clients intact. The client ID field in the same panel is for manual setup. It only adds a public ID. Blank input leaves saved clients unchanged.
 
 Preferences retain ordered public IDs and explicit account bindings. Store imported desktop secrets per client in macOS Keychain. Save a replacement before switching providers. A denied write preserves the previous configuration. On restart, a failed read blocks only that client. If the item is absent, a saved ID may use `MEETING_SHIELD_GOOGLE_CLIENT_SECRET` only when `MEETING_SHIELD_GOOGLE_CLIENT_ID` matches exactly. For older clients missing a required secret, use **JSON erneuern** once. Keep both variables out of child processes.
 
@@ -153,7 +161,7 @@ The alert is a reliability mechanism, not decoration:
 - `S` snoozes.
 - `Esc` never dismisses.
 
-After Join/Open, show the slim fallback alert for about 10 seconds with `Open again` and `Dismiss this event`.
+After a clean Join/Open, show nothing: the reminder is done and the meeting window confirms it. A failed launch keeps the reminder and asks what to do. Only a launch that succeeded with a warning shows the slim fallback alert for about 10 seconds with `Open again` and `Dismiss this event`; Rune production never switches browser or profile by itself, so it does not normally occur there.
 
 ## Presentation And Wake Behavior
 

@@ -22,7 +22,7 @@ use coverage::Coverage;
 ///
 /// The status panel reads this name too, so one table serves every surface and Settings never
 /// keeps a second one.
-pub(crate) use status::{failed_accounts, german as german_status};
+pub(crate) use status::{failed_accounts, german as german_status, settings_remedy};
 pub const PREFERRED_WIDTH: f32 = crate::state::size::AGENDA.0;
 
 /// Exact port of `MenuContentView.preferredHeight(eventCount:...)`.
@@ -133,14 +133,17 @@ pub fn view(state: &State) -> El {
     let day = state.agenda_day.unwrap_or(state.month.today);
     let coverage = Coverage::new(state);
     let events = state.agenda();
-    let mut body = col()
+    // The month stays put: only what belongs to the chosen day scrolls below it.
+    let header = col()
+        .key("agenda-header")
         .w_full()
         .gap(6.)
         .px(12.)
-        .py(8.)
+        .pt(8.)
         .child(calendar::month(state, day, &events, &coverage))
         .child(ui::divider(&t));
-    if state.health_expanded {
+    let mut body = col().w_full().gap(6.).px(12.).pt(6.).pb(8.);
+    if state.health_expanded && status::raised(state) {
         body = body.child(status::details(state));
     }
     body = body.child(agenda_section(state, day, events, &coverage));
@@ -150,6 +153,7 @@ pub fn view(state: &State) -> El {
         .w_full()
         .h_full()
         .fill(t.bg)
+        .child(header)
         .child(
             col()
                 .key("agenda-scroll")
@@ -162,6 +166,12 @@ pub fn view(state: &State) -> El {
         .child(bottom_bar(state))
 }
 
+/// The panel opens above the meetings, so both of its controls return to the top.
+fn toggle_panel(state: &mut State, tx: &mut rune::Tx) {
+    state.dispatch(Action::ToggleHealth);
+    tx.scroll_to_instant("agenda-scroll", 0., 0.);
+}
+
 fn health_toggle(state: &State) -> El {
     let t = ui::theme(state);
     let def = match state.health.level {
@@ -169,22 +179,25 @@ fn health_toggle(state: &State) -> El {
         HealthLevel::Partial => &SHIELD_WARNING,
         HealthLevel::Unavailable => &SHIELD_OFF,
     };
-    el().key("health-toggle")
-        .role("button")
+    let mark = el().key("health-toggle").size(32., 32.).center();
+    // Without a problem there is nothing to open: the shield only says that all is well.
+    if !status::raised(state) {
+        return mark
+            .role("img")
+            .label("Schutz aktiv")
+            .help("Schutz aktiv")
+            .child(icon(def, 17.0).color(t.text2));
+    }
+    mark.role("button")
         .label("Schutzdetails")
         .help("Schutzdetails")
         .expanded(state.health_expanded)
         .focusable(true)
         .tab_always(true)
         .press_on_return()
-        .size(32., 32.)
-        .center()
         .radius(5.0)
         .motion(motion::SNAPPY)
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-            s.dispatch(Action::ToggleHealth);
-            tx.scroll_to_instant("agenda-scroll", 0., 0.);
-        })
+        .on_press(toggle_panel)
         .child(icon(def, 17.0).color(if state.health_expanded {
             t.accent
         } else {
@@ -469,7 +482,8 @@ fn agenda_section(
     coverage: &Coverage,
 ) -> El {
     let t = ui::theme(state);
-    events.retain(|e| coverage.in_window(day) && calendar::occurs(e, day));
+    // A failed refresh limits what we can verify, not which known meetings we show.
+    events.retain(|e| coverage.requested(day) && calendar::occurs(e, day));
     let count = events.len();
     let mut heading = row()
         .w_full()
@@ -502,6 +516,12 @@ fn agenda_section(
             )
         {
             section = section.child(el().key(key).role("status").label(message));
+        } else if let Some(notice) = coverage
+            .requested(day)
+            .then(|| status::account_notice(state, &t))
+            .flatten()
+        {
+            section = section.child(notice);
         } else {
             section = section.child(
                 text(message)
@@ -741,6 +761,70 @@ mod tests {
     }
 
     #[test]
+    fn the_month_stays_while_the_day_scrolls_and_another_day_starts_at_the_top() {
+        let mut state = crate::demo::timeline();
+        state.surface = Surface::Agenda;
+        let last = state.agenda().last().unwrap().id.clone();
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        let y = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key}"))
+                .rect[1]
+        };
+        let row = format!("agenda-info-{last}");
+        let (month, heading, before) = (y(&rt, "month"), y(&rt, "agenda-heading"), y(&rt, &row));
+        let settle = |rt: &mut Runtime<State>, at: f32| {
+            for _ in 0..10 {
+                rt.wheel(160., at, -80.);
+                rt.frame(1. / 60.);
+            }
+        };
+        settle(&mut rt, 100.);
+        assert_eq!(y(&rt, &row), before, "the month itself does not scroll");
+        settle(&mut rt, 300.);
+        assert!(y(&rt, &row) < before, "the meetings scroll");
+        assert_eq!(y(&rt, "month"), month, "the month stays");
+
+        click(&mut rt, "month-next");
+        rt.frame(1. / 60.);
+        assert_eq!(y(&rt, "month"), month);
+        assert!((y(&rt, "agenda-heading") - heading).abs() < 40.);
+        assert!(y(&rt, "agenda-heading") > month + 100.);
+        click(&mut rt, "month-today");
+        rt.frame(1. / 60.);
+        assert_eq!(y(&rt, "agenda-heading"), heading, "today starts at the top");
+    }
+
+    #[test]
+    fn both_status_controls_show_the_panel_from_any_scroll_position() {
+        for control in ["status-warning", "health-toggle"] {
+            let mut state = crate::demo::timeline();
+            state.surface = Surface::Agenda;
+            state.warnings.persistence = true;
+            let mut rt = runtime(state);
+            rt.frame(0.);
+            for _ in 0..10 {
+                rt.wheel(160., 300., -80.);
+                rt.frame(1. / 60.);
+            }
+            click(&mut rt, control);
+            rt.frame(1. / 60.);
+            let panel = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("status-details"))
+                .unwrap();
+            assert_eq!(
+                panel.visible[1], panel.rect[1],
+                "{control}: the panel starts in view"
+            );
+        }
+    }
+
+    #[test]
     fn last_row_disclosure_scrolls_its_source_into_view() {
         let mut state = crate::demo::timeline();
         state.surface = Surface::Agenda;
@@ -803,6 +887,69 @@ mod tests {
                 .iter()
                 .any(|e| e.text.as_deref() == Some("1 Termin"))
         );
+    }
+
+    #[test]
+    fn repeated_failures_keep_today_and_the_next_join_visible() {
+        let mut state = crate::demo::stale_agenda();
+        state.health_expanded = true;
+        state.health.title = "Partly protected".into();
+        state.health.schedule = "Some selected calendars could not be refreshed. Cached meetings may be out of date. Notifications are off, so reminders only appear in the app.".into();
+        state.warnings.status = Some(
+            "2 calendar accounts could not be refreshed. Saved meetings are shown where available."
+                .into(),
+        );
+        state.warnings.notification =
+            Some("Notifications are turned off for Meeting Shield in System Settings.".into());
+        state.warnings.agenda_coverage = AgendaCoverage::Partial;
+        state.warnings.fetch_window = Some(shield_engine::sync::Window {
+            start: state.now.timestamp() - 86400,
+            end: state.now.timestamp() - 1,
+        });
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        let shown = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!shown.contains("Außerhalb"), "{shown}");
+        assert!(shown.contains("2 Konten nicht aktuell"), "{shown}");
+        assert_eq!(shown.matches("Mitteilungen").count(), 1, "{shown}");
+        for key in [
+            "status-partial",
+            "status-cache",
+            "health-refresh",
+            "health-open-settings",
+            "agenda-count",
+            "next-empty",
+        ] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        for key in [
+            "health-diagnostics",
+            "status-error-settings",
+            "status-notification-settings",
+            "next-title",
+            "next-join",
+        ] {
+            let [x, y, w, h] = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key}: {shown}"))
+                .rect;
+            assert!(
+                x >= 0. && x + w <= 340. && y >= 0. && y + h <= 440.,
+                "{key}: {x},{y} {w}×{h}"
+            );
+        }
+        click(&mut rt, "status-notification-settings");
+        assert_eq!(rt.state.take_effects(), [Effect::OpenNotificationSettings]);
+        click(&mut rt, "status-error-settings");
+        assert_eq!(rt.state.pane, crate::state::SettingsPane::Calendars);
+        assert_eq!(rt.state.take_effects(), [Effect::Show(Surface::Settings)]);
     }
 
     #[test]

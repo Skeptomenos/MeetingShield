@@ -2,7 +2,7 @@
 
 use crate::state::{Account, State};
 use chrono::{DateTime, Local};
-use shield_engine::sync::Failure;
+use shield_engine::sync::{CalendarFailure, Failure, OAuthFailure};
 use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Default)]
@@ -10,6 +10,8 @@ pub struct Diagnostics {
     accounts: BTreeMap<String, Refresh>,
     steps: BTreeMap<Step, Option<crate::google::Error>>,
     logging: bool,
+    #[cfg(test)]
+    refresh_logs: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,9 +110,15 @@ impl Diagnostics {
             return false;
         }
         self.accounts.insert(id.to_owned(), new);
-        #[cfg(all(target_os = "macos", not(test)))]
-        if self.logging && (new.failure.is_some() || old.failure.is_some() || old.success.is_none())
+        // Retry scheduling and attempt counts change the report, not the diagnosis.
+        // Compare only this account's typed outcome, including HTTP status and reason.
+        if self.logging
+            && (new.failure != old.failure
+                || (old.success.is_none() && new.success.is_some() && new.failure.is_none()))
         {
+            #[cfg(test)]
+            self.refresh_logs.push(new.fields());
+            #[cfg(all(target_os = "macos", not(test)))]
             write_log(&new.fields(), new.failure.is_some());
         }
         true
@@ -129,41 +137,88 @@ fn write_log(message: &str, failed: bool) {
     }
 }
 
+/// What the person can do about a failure. The account row turns it into one button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    /// Import the Google client's JSON file again.
+    RenewClient,
+    /// Sign in to this account again.
+    Reconnect,
+    /// Nothing to press: the text names the check, or the app retries by itself.
+    None,
+}
+
 struct Cause {
+    /// Log and export only. Technical detail never reaches the settings text.
     code: &'static str,
-    label: &'static str,
-    step: &'static str,
+    /// One short German sentence, or two when the person must check something outside the app.
+    text: &'static str,
+    remedy: Remedy,
 }
 
 fn cause(failure: Failure) -> Cause {
     use Failure::*;
-    let (code, label, step) = match failure {
-        Configuration => (
-            "configuration",
-            "Google-Konfiguration fehlerhaft",
-            "Desktop-Client prüfen",
-        ),
-        Reconnect => (
-            "reconnect",
-            "Anmeldung abgelaufen",
-            "Konto erneut verbinden",
-        ),
+    const UNREADABLE: &str = "Google-Antwort nicht lesbar.";
+    const REFUSED: &str = "Google lehnt die Zugangsdaten ab.";
+    const EXPIRED: &str = "Anmeldung abgelaufen.";
+    let (code, text, remedy) = match failure {
+        OAuth { reason, .. } => match reason {
+            OAuthFailure::InvalidRequest => ("oauth_invalid_request", REFUSED, Remedy::RenewClient),
+            OAuthFailure::InvalidRequestWithoutSecret => (
+                "oauth_invalid_request_without_secret",
+                "Zugangsdaten fehlen.",
+                Remedy::RenewClient,
+            ),
+            OAuthFailure::Rejected => ("oauth_rejected", REFUSED, Remedy::RenewClient),
+            OAuthFailure::MissingScope => (
+                "oauth_missing_scope",
+                "Kalenderzugriff fehlt.",
+                Remedy::Reconnect,
+            ),
+            OAuthFailure::Malformed => ("oauth_malformed", UNREADABLE, Remedy::None),
+            OAuthFailure::MissingField => ("oauth_missing_field", UNREADABLE, Remedy::None),
+            OAuthFailure::TooLarge => ("oauth_too_large", UNREADABLE, Remedy::None),
+        },
+        CalendarPayload { events: true, .. } => ("events_payload", UNREADABLE, Remedy::None),
+        CalendarPayload { events: false, .. } => {
+            ("calendar_list_payload", UNREADABLE, Remedy::None)
+        }
+        CalendarData { events, reason } => {
+            let code = match (events, reason) {
+                (true, CalendarFailure::Page) => "events_page",
+                (false, CalendarFailure::Page) => "calendar_list_page",
+                (true, CalendarFailure::Identity) => "events_identity",
+                (false, CalendarFailure::Identity) => "calendar_list_identity",
+                (true, CalendarFailure::Fields) => "events_fields",
+                (false, CalendarFailure::Fields) => "calendar_list_fields",
+                (_, CalendarFailure::Date) => "events_date",
+                (_, CalendarFailure::EmptyCatalogue) => "calendar_list_empty",
+            };
+            let text = if reason == CalendarFailure::EmptyCatalogue {
+                "Keine Kalender gefunden."
+            } else {
+                UNREADABLE
+            };
+            (code, text, Remedy::None)
+        }
+        Configuration => ("configuration", REFUSED, Remedy::RenewClient),
+        Reconnect | Http { status: 401, .. } => ("reconnect", EXPIRED, Remedy::Reconnect),
         Storage => (
             "storage",
-            "Zugriff auf Schlüsselbund fehlgeschlagen",
-            "Schlüsselbund prüfen",
+            "Kein Zugriff auf den Schlüsselbund. Bitte dort prüfen.",
+            Remedy::None,
         ),
-        Offline => ("offline", "Offline", "Internetverbindung prüfen"),
-        Network => ("network", "Netzwerkfehler", "Verbindung prüfen"),
-        Timeout => ("timeout", "Zeitüberschreitung", "Verbindung prüfen"),
+        Offline => ("offline", "Keine Internetverbindung.", Remedy::None),
+        Network => ("network", "Keine Verbindung zu Google.", Remedy::None),
+        Timeout => ("timeout", "Google antwortet nicht.", Remedy::None),
         RateLimited
         | Http {
             rate_limited: true, ..
         }
         | Http { status: 429, .. } => (
             "rate_limit",
-            "Anfragelimit erreicht",
-            "Automatischen Versuch abwarten",
+            "Google begrenzt gerade die Anfragen.",
+            Remedy::None,
         ),
         Unavailable
         | Http {
@@ -171,43 +226,56 @@ fn cause(failure: Failure) -> Cause {
             ..
         } => (
             "unavailable",
-            "Dienst nicht verfügbar",
-            "Später erneut versuchen",
+            "Google ist gerade nicht erreichbar.",
+            Remedy::None,
         ),
-        Http { status: 401, .. } => (
-            "reconnect",
-            "Anmeldung abgelaufen",
-            "Konto erneut verbinden",
+        Http { status: 403, .. } => (
+            "forbidden",
+            "Google verweigert den Zugriff. Bitte Kalenderrechte prüfen.",
+            Remedy::None,
         ),
-        Http { status: 403, .. } => ("forbidden", "Zugriff verweigert", "Kalenderrechte prüfen"),
-        Http { .. } => ("http", "Anfrage fehlgeschlagen", "Kalenderzugriff prüfen"),
-        InvalidResponse => (
-            "invalid_response",
-            "Ungültige Antwort",
-            "Erneut aktualisieren",
+        Http { .. } => ("http", "Google-Anfrage fehlgeschlagen.", Remedy::None),
+        InvalidResponse => ("invalid_response", UNREADABLE, Remedy::None),
+        Pagination => ("pagination", UNREADABLE, Remedy::None),
+        Conflict => (
+            "conflict",
+            "Konto ist nicht eindeutig zugeordnet.",
+            Remedy::None,
         ),
-        Pagination => (
-            "pagination",
-            "Unvollständige Antwort",
-            "Erneut aktualisieren",
-        ),
-        Conflict => ("conflict", "Kontokonflikt", "Kontozuordnung prüfen"),
         InvalidWindow => (
             "invalid_window",
-            "Ungültiger Zeitraum",
-            "Datum und Uhrzeit prüfen",
+            "Bitte Datum und Uhrzeit am Mac prüfen.",
+            Remedy::None,
         ),
     };
-    Cause { code, label, step }
+    Cause { code, text, remedy }
+}
+
+/// The one action that resolves this account's current failure.
+pub fn remedy(state: &State, account_id: &str) -> Remedy {
+    state
+        .diagnostics
+        .failure(account_id)
+        .map_or(Remedy::None, |failure| cause(failure).remedy)
 }
 
 impl Refresh {
     fn http(self) -> Option<u16> {
         match self.failure {
-            Some(Failure::Http {
-                status: status @ 100..=599,
-                ..
-            }) => Some(status),
+            Some(
+                Failure::Http {
+                    status: status @ 100..=599,
+                    ..
+                }
+                | Failure::OAuth {
+                    status: Some(status @ 100..=599),
+                    ..
+                }
+                | Failure::CalendarPayload {
+                    status: Some(status @ 100..=599),
+                    ..
+                },
+            ) => Some(status),
             _ => None,
         }
     }
@@ -232,6 +300,7 @@ fn local_time(seconds: i64) -> Option<DateTime<Local>> {
     DateTime::from_timestamp(seconds, 0).map(|time| time.with_timezone(&Local))
 }
 
+/// The failure, if any, then the last success. HTTP and OAuth detail stays in the log and export.
 pub fn account_lines(state: &State, account_id: &str) -> Vec<String> {
     let Some(account) = state.account(account_id) else {
         return Vec::new();
@@ -245,24 +314,23 @@ pub fn account_lines(state: &State, account_id: &str) -> Vec<String> {
         .get(account_id)
         .copied()
         .unwrap_or_default();
-    let mut lines = vec![refresh.success.and_then(local_time).map_or_else(
-        || "Zuletzt erfolgreich: Noch nie".into(),
-        |time| format!("Zuletzt erfolgreich: {}", time.format("%d.%m.%Y %H:%M")),
-    )];
+    let mut lines = Vec::new();
     if let Some(failure) = refresh.failure {
         let cause = cause(failure);
-        let http = refresh
-            .http()
-            .map_or_else(String::new, |n| format!(" · HTTP {n}"));
-        lines.push(format!("{}{http}", cause.label));
+        // A retry time only helps when the person has nothing to do but wait.
         let retry = refresh
             .retry
+            .filter(|_| cause.remedy == Remedy::None)
             .and_then(local_time)
             .map_or_else(String::new, |time| {
-                format!(" · Nächster Versuch: {}", time.format("%H:%M"))
+                format!(" Neuer Versuch um {}.", time.format("%H:%M"))
             });
-        lines.push(format!("{}{retry}", cause.step));
+        lines.push(format!("{}{retry}", cause.text));
     }
+    lines.push(refresh.success.and_then(local_time).map_or_else(
+        || "Noch nie aktualisiert".into(),
+        |time| format!("Zuletzt aktualisiert: {}", time.format("%d.%m.%Y %H:%M")),
+    ));
     lines
 }
 
@@ -315,6 +383,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_flips_and_repeated_attempts_update_the_report_without_log_spam() {
+        let mut state = crate::demo::state();
+        let id = state.accounts[0].id.clone();
+        let d = &mut state.diagnostics;
+        d.enable_logging();
+        for attempt in 1..=120 {
+            assert!(d.record(&id, None, Some(Failure::Offline), attempt, None));
+            assert!(d.record(
+                &id,
+                None,
+                Some(Failure::Offline),
+                attempt,
+                Some(60 * i64::from(attempt))
+            ));
+        }
+        assert_eq!(d.refresh_logs.len(), 1);
+        assert_eq!(d.accounts[&id].retry, Some(7200));
+        assert!(report(&state).contains("result=offline http=- failures=120 retry=true"));
+    }
+
+    #[test]
+    fn log_transitions_are_independent_per_account_and_reset_on_removal() {
+        let mut d = Diagnostics::default();
+        d.enable_logging();
+        for id in ["first", "second"] {
+            d.record(id, None, Some(Failure::Offline), 1, None);
+        }
+        assert_eq!(d.refresh_logs.len(), 2);
+        for status in [502, 503] {
+            d.record(
+                "first",
+                None,
+                Some(Failure::Http {
+                    status,
+                    rate_limited: false,
+                }),
+                2,
+                None,
+            );
+        }
+        assert_eq!(d.refresh_logs.len(), 4);
+        d.record("first", Some(100), None, 0, None);
+        d.record("first", Some(160), None, 0, None);
+        d.record("second", None, Some(Failure::Offline), 2, None);
+        assert_eq!(d.refresh_logs.len(), 5);
+        assert!(d.refresh_logs[4].contains("result=ok"));
+        d.record("first", None, Some(Failure::Offline), 1, None);
+        d.retain_accounts(&[]);
+        d.record("first", None, Some(Failure::Offline), 1, None);
+        assert_eq!(d.refresh_logs.len(), 7);
+    }
+
+    #[test]
     fn recovery_and_authentication_expose_only_the_latest_typed_outcome() {
         use crate::google::Error;
         let mut state = State::default();
@@ -334,6 +455,96 @@ mod tests {
         assert!(!report.contains("denied"));
         assert!(report.contains("event=authentication result=ok"));
         assert!(report.contains("event=client_recovery result=storage"));
+    }
+
+    #[test]
+    fn invalid_request_advice_distinguishes_observation_from_cause() {
+        let mut state = crate::demo::state();
+        let id = state.accounts[0].id.clone();
+        for reason in [
+            OAuthFailure::InvalidRequest,
+            OAuthFailure::InvalidRequestWithoutSecret,
+        ] {
+            state.diagnostics.record(
+                &id,
+                None,
+                Some(Failure::OAuth {
+                    status: Some(400),
+                    reason,
+                }),
+                1,
+                None,
+            );
+            let lines = account_lines(&state, &id);
+            assert_eq!(
+                lines[0],
+                if reason == OAuthFailure::InvalidRequestWithoutSecret {
+                    "Zugangsdaten fehlen."
+                } else {
+                    "Google lehnt die Zugangsdaten ab."
+                }
+            );
+            assert_eq!(remedy(&state, &id), Remedy::RenewClient);
+            assert!(!lines.join(" ").contains("HTTP") && !lines.join(" ").contains("OAuth"));
+            assert!(report(&state).contains("http=400"));
+        }
+    }
+
+    #[test]
+    fn failure_stage_and_reason_survive_without_payload_or_unbounded_status() {
+        let mut state = crate::demo::state();
+        let id = state.accounts[0].id.clone();
+        for (failure, code, status) in [
+            (
+                Failure::OAuth {
+                    status: Some(400),
+                    reason: OAuthFailure::InvalidRequest,
+                },
+                "oauth_invalid_request",
+                "400",
+            ),
+            (
+                Failure::OAuth {
+                    status: Some(200),
+                    reason: OAuthFailure::MissingScope,
+                },
+                "oauth_missing_scope",
+                "200",
+            ),
+            (
+                Failure::CalendarPayload {
+                    status: Some(200),
+                    events: true,
+                },
+                "events_payload",
+                "200",
+            ),
+            (
+                Failure::CalendarPayload {
+                    status: Some(65535),
+                    events: false,
+                },
+                "calendar_list_payload",
+                "-",
+            ),
+            (
+                Failure::CalendarData {
+                    events: true,
+                    reason: CalendarFailure::Date,
+                },
+                "events_date",
+                "-",
+            ),
+        ] {
+            state.diagnostics.record(&id, None, Some(failure), 1, None);
+            let fields = state.diagnostics.accounts[&id].fields();
+            assert!(fields.contains(&format!("result={code} http={status} ")));
+            assert!(report(&state).contains(&fields));
+            let lines = account_lines(&state, &id).join("\n");
+            for technical in ["65535", "HTTP", "OAuth", code] {
+                assert!(!lines.contains(technical), "{lines}");
+            }
+        }
     }
 
     #[test]
@@ -414,10 +625,7 @@ mod tests {
         let first = state.accounts[0].id.clone();
         let second = state.accounts[1].id.clone();
         state.diagnostics = Diagnostics::default();
-        assert_eq!(
-            account_lines(&state, &first),
-            ["Zuletzt erfolgreich: Noch nie"]
-        );
+        assert_eq!(account_lines(&state, &first), ["Noch nie aktualisiert"]);
         let now = state.now.timestamp();
         let d = &mut state.diagnostics;
         d.record(&first, Some(now - 90), None, 0, None);
@@ -432,7 +640,7 @@ mod tests {
         assert_eq!(d.last_success(&second), Some(now - 40));
         assert_eq!(d.failure(&second), None);
         let text = account_lines(&state, &first).join("\n");
-        assert!(text.contains("HTTP 429") && text.contains("Versuch"));
+        assert!(text.contains("begrenzt") && text.contains("Neuer Versuch um"));
         state.diagnostics.record(&first, Some(now), None, 0, None);
         assert_eq!(account_lines(&state, &first).len(), 1);
         assert!(!report(&state).contains("429"));
@@ -464,15 +672,11 @@ mod tests {
         }
         state.accounts.reverse();
         assert_eq!(report(&state), text);
-        let lines = account_lines(&state, marker).join("\n");
-        assert!(lines.contains("Konfiguration") && !lines.contains("verbinden"));
+        assert_eq!(remedy(&state, marker), Remedy::RenewClient);
         state
             .diagnostics
             .record(marker, None, Some(Failure::Reconnect), 2, None);
-        assert!(
-            account_lines(&state, marker)
-                .join("\n")
-                .contains("verbinden")
-        );
+        assert_eq!(remedy(&state, marker), Remedy::Reconnect);
+        assert!(!account_lines(&state, marker).join(" ").contains(marker));
     }
 }

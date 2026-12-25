@@ -140,6 +140,7 @@ struct GoogleDefaultRefreshRecoveryTests {
     @MainActor
     private final class Fixture {
         let marker = "p14-defaults-\(UUID().uuidString)"
+        let domain = TestPreferences.domain("p14-defaults")
         let requests = Requests()
         let scenario: Scenario
         let directory: URL
@@ -152,9 +153,9 @@ struct GoogleDefaultRefreshRecoveryTests {
         init(scenario: Scenario, explicitSelection: Bool = false) throws {
             self.scenario = scenario
             directory = try TestTempDirectory.make()
-            defaults = try #require(UserDefaults(suiteName: marker))
-            defaults.removePersistentDomain(forName: marker)
-            settings = AppSettingsStore(domainName: marker)
+            defaults = try #require(UserDefaults(suiteName: domain))
+            defaults.removePersistentDomain(forName: domain)
+            settings = AppSettingsStore(domainName: domain)
             cache = EventCacheStore(fileURL: directory.appending(path: "event-cache.json"))
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [StubURLProtocol.self]
@@ -214,7 +215,7 @@ struct GoogleDefaultRefreshRecoveryTests {
 
         func expectOfflineRestart(names: Set<String>, freshName: String?, saved: EventCacheEnvelope) async throws {
             let savedBytes = try Data(contentsOf: cache.fileURL)
-            let reloaded = AppSettingsStore(domainName: marker)
+            let reloaded = AppSettingsStore(domainName: domain)
             #expect(reloaded.snapshot == settings.snapshot)
             requests.move(to: .offline)
             let restarted = makeCoordinator(settings: reloaded)
@@ -249,7 +250,7 @@ struct GoogleDefaultRefreshRecoveryTests {
 
         func cleanup() {
             session.invalidateAndCancel()
-            defaults.removePersistentDomain(forName: marker)
+            defaults.removePersistentDomain(forName: domain)
             try? FileManager.default.removeItem(at: directory)
         }
 

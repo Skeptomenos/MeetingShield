@@ -31,10 +31,19 @@ pub(super) struct Pending {
     deferred_save: bool,
     pub(super) saved: BTreeSet<String>,
     pub(super) removals: BTreeMap<String, i64>,
-    pub(super) wake: Arc<Mutex<Option<sync::Wake>>>,
+    wake: Arc<Mutex<Option<sync::Wake>>>,
 }
 
 impl Pending {
+    pub(super) fn set_wake(&self, wake: sync::Wake) {
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
+        // Host registration follows Session::initial. A fast read may have sent
+        // its only completion before there was a callback to notify.
+        if !self.jobs.is_empty() {
+            wake();
+        }
+    }
+
     pub(super) fn saving(&self, id: &str) -> bool {
         self.staging.contains_key(id)
             || self.registering.contains_key(id)
@@ -111,16 +120,10 @@ impl Runtime {
                 Some(_) => return Err(Error::Storage),
                 None => lifecycle::persisted(id),
             };
-            let missing = self.secrets.is_some() && !config.has_secret();
-            self.build(state, config).map(|workers| (workers, missing))
+            self.build(state, config)
         });
         match built {
-            Ok((workers, missing)) => {
-                self.adopt(state, id, workers);
-                if let Some(client) = self.clients.get_mut(id) {
-                    client.missing_secret = missing;
-                }
-            }
+            Ok(workers) => self.adopt(state, id, workers),
             Err(error) => {
                 state
                     .diagnostics
@@ -213,6 +216,7 @@ impl Runtime {
         {
             state.warnings.oauth_import = Some("Zugangsdaten im Schlüsselbund gespeichert. Die Einstellungen konnten nicht gespeichert werden. Prüfe den Client nach dem Neustart.".into());
         }
+        self.publish_importing(state);
     }
 
     /// Only a committed settings change may schedule deletion. Removing an account
@@ -430,6 +434,22 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn a_startup_read_that_finished_before_host_registration_still_wakes_the_host() {
+        let mut runtime = Runtime::default();
+        let (send, receive) = mpsc::channel();
+        send.send(Err(Error::Storage)).unwrap();
+        runtime
+            .keychain
+            .jobs
+            .insert("synthetic".into(), (Operation::Load(1), receive));
+        let (wake, ready) = mpsc::channel();
+        runtime.set_wake(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        assert!(ready.try_recv().is_ok());
     }
 
     #[test]

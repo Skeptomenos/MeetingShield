@@ -3,6 +3,65 @@ use crate::Preferences;
 
 const NOW: i64 = 1_800_000_000;
 
+fn assert_rejected_dates_preserve_snapshot(item: &str) {
+    struct Dates<'a>(&'a str);
+    impl Transport for Dates<'_> {
+        fn get(&mut self, request: &Request) -> Result<String, Failure> {
+            if request.url.path().ends_with("/calendarList") {
+                return Synthetic::default().get(request);
+            }
+            Ok(format!(r#"{{"items":[{}]}}"#, self.0))
+        }
+    }
+    let mut coordinator = Coordinator::default();
+    let accounts = &accounts()[..1];
+    let prefs = Preferences::default();
+    let first = coordinator.request(accounts, &prefs, NOW).unwrap().unwrap();
+    let initial = coordinator.finish(first.run(&mut Synthetic::default()), NOW);
+    assert_eq!(initial.disposition, Disposition::Applied);
+    let saved = coordinator.cache().clone();
+    assert_eq!(saved.get("one").unwrap().events.len(), 1);
+    let next = coordinator
+        .request(accounts, &prefs, NOW + 60)
+        .unwrap()
+        .unwrap();
+    let completion = coordinator.finish(next.run(&mut Dates(item)), NOW + 60);
+    assert_eq!(completion.disposition, Disposition::Applied);
+    let view = coordinator.view(NOW + 60);
+    assert_eq!(
+        view.accounts["one"].failure,
+        Some(Failure::CalendarData {
+            events: true,
+            reason: CalendarFailure::Date,
+        })
+    );
+    assert_eq!(view.accounts["one"].fetched_at, Some(NOW));
+    assert_eq!(coordinator.cache(), &saved);
+    assert_eq!(view.events.len(), 1);
+}
+
+#[test]
+fn ambiguous_recurrence_origin_preserves_snapshot() {
+    assert_rejected_dates_preserve_snapshot(
+        r#"{
+        "id":"instance","recurringEventId":"series",
+        "originalStartTime":{"dateTime":"2026-10-25T02:30:00","timeZone":"Europe/Berlin"},
+        "start":{"dateTime":"2026-10-25T10:00:00Z"},"end":{"dateTime":"2026-10-25T11:00:00Z"}
+    }"#,
+    );
+}
+
+#[test]
+fn reversed_cross_zone_interval_preserves_snapshot() {
+    assert_rejected_dates_preserve_snapshot(
+        r#"{
+        "id":"crosszone",
+        "start":{"dateTime":"2026-10-25T10:00:00","timeZone":"Europe/Berlin"},
+        "end":{"dateTime":"2026-10-25T10:30:00","timeZone":"Asia/Kolkata"}
+    }"#,
+    );
+}
+
 #[test]
 fn an_empty_catalogue_cannot_certify_coverage_or_erase_a_prior_fetch() {
     struct Empty;

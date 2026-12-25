@@ -247,7 +247,7 @@ struct GoogleCalendarPaginationTests {
     @MainActor
     func rememberedDefaultsRequireCompleteAccountCatalog(scenario: CatalogScenario) async throws {
         let marker = "p02-catalog-completeness-\(UUID().uuidString)"
-        let domain = "MeetingShieldCatalogCompletenessTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("MeetingShieldCatalogCompletenessTests")
         let directory = try TestTempDirectory.make()
         defer { try? FileManager.default.removeItem(at: directory) }
         let defaults = try #require(UserDefaults(suiteName: domain))

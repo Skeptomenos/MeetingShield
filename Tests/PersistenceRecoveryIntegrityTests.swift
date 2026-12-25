@@ -10,7 +10,7 @@ struct PersistenceRecoveryIntegrityTests {
     @Test("Unreadable saved settings survive ordinary updates and provider-default reconciliation", arguments: SettingsDamage.allCases)
     @MainActor
     func unreadableSettingsAreNotReplaced(damage: SettingsDamage) throws {
-        let domain = "PersistenceRecoveryIntegrityTests.settings.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("PersistenceRecoveryIntegrityTests.settings")
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let malformed = Data("{\"defaultLeadTime\":".utf8)
@@ -44,7 +44,7 @@ struct PersistenceRecoveryIntegrityTests {
     @Test("Absent and valid explicit-none settings still persist ordinary updates", arguments: SettingsSeed.allCases)
     @MainActor
     func writableSettingsKeepNormalPersistence(seed: SettingsSeed) throws {
-        let domain = "PersistenceRecoveryIntegrityTests.settings-control.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("PersistenceRecoveryIntegrityTests.settings-control")
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         switch seed {

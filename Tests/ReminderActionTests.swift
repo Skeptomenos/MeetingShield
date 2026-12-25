@@ -402,7 +402,7 @@ struct ReminderActionTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldReminderActionTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldReminderActionTests")
             _ = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)
             settings.update {

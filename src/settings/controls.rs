@@ -5,25 +5,23 @@
 //! labelled for the accessibility tree and dispatches one [`Action`].
 
 use rune::tok::{motion, radius, space, type_};
-use rune::{Align, Color, El, ScrollSpec, col, el, row, text};
+use rune::{Color, El, ScrollSpec, col, el, row, text};
 
 use crate::state::{Action, State};
 use crate::ui;
 pub(crate) use crate::ui::{ButtonKind, Tok};
 
-/// A titled group of rows, in the Orbit section style: a plain heading over hairline rows.
-pub(crate) fn section(t: Tok, key: &str, title: &str, rows: impl IntoIterator<Item = El>) -> El {
-    col()
-        .key(format!("section-{key}"))
-        .w_full()
-        .gap(space::S2)
-        .child(
-            text(title)
-                .key(format!("section-{key}-title"))
-                .font(rune::TextStyle::new(16.0, 550.0).tracking(-0.2))
-                .color(t.text),
-        )
-        .child(card(t, key, rows))
+/// One panel of rows that belong together. Its rows name themselves, so it needs no heading.
+pub(crate) fn group(t: Tok, key: &str, rows: impl IntoIterator<Item = El>) -> El {
+    panel(t, card(t, key, rows).px(space::S3))
+}
+
+/// The one raised surface settings content sits on.
+pub(crate) fn panel(t: Tok, body: El) -> El {
+    body.py(space::S1)
+        .fill(t.panel)
+        .border(1.0, t.border)
+        .radius(10.0)
 }
 
 /// A flat group of rows, separated by hairlines as in the Orbit settings list.
@@ -46,23 +44,22 @@ pub(crate) fn divider(t: Tok, index: usize) -> El {
         .a11y_hidden()
 }
 
-/// A row: a label stack on the left, an optional control on the right.
-pub(crate) fn row_with(t: Tok, key: &str, title: &str, subtitle: Option<&str>, control: El) -> El {
-    let mut labels = col().min_w(0.).grow(1.).gap(2.).child(
-        text(title)
-            .font(rune::TextStyle::new(14., 400.))
-            .color(t.text),
-    );
-    if let Some(detail) = subtitle {
-        labels = labels.child(text(detail).font(type_::LABEL).color(t.text2).wrap());
-    }
+/// A row: a label on the left, its control on the right.
+pub(crate) fn row_with(t: Tok, key: &str, title: &str, control: El) -> El {
     row()
         .key(key)
         .w_full()
-        .min_h(44.)
+        .min_h(40.)
         .gap(12.)
         .items_center()
-        .child(labels)
+        .child(
+            text(title)
+                .font(rune::TextStyle::new(14., 400.))
+                .color(t.text)
+                .min_w(0.)
+                .grow(1.)
+                .wrap(),
+        )
         .child(control)
 }
 
@@ -154,36 +151,15 @@ pub(crate) fn picker(
                 },
             );
         });
-    row_with(t, &format!("{key}-row"), label, None, field)
-}
-
-/// A plain text row, such as a status line.
-pub(crate) fn value_row(t: Tok, key: &str, title: &str, value: &str) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .min_h(44.0)
-        .center_y()
-        .justify_between()
-        .child(
-            text(title)
-                .font(rune::TextStyle::new(14., 400.))
-                .color(t.text),
-        )
-        .child(
-            text(value)
-                .font(type_::LABEL)
-                .color(t.text2)
-                .align(Align::End),
-        )
+    row_with(t, &format!("{key}-row"), label, field)
 }
 
 /// The shared button, with a guard wrapper for actions that need a runtime check.
-pub(crate) fn button(
+pub(crate) fn button<M>(
     t: Tok,
     key: &str,
     label: &str,
-    on_press: impl Fn(&mut State) + 'static,
+    on_press: impl rune::IntoPressHandler<M>,
     kind: ButtonKind,
 ) -> El {
     let (fill, ink) = match kind {
@@ -205,11 +181,13 @@ pub(crate) fn button(
         .radius(radius::LG)
         .fill(fill)
         .border(1.0, Color::TRANSPARENT)
+        // A quiet button is only its text, so the text answers the pointer, not a box around it.
         .hover(if kind == ButtonKind::Quiet {
-            t.track
+            Color::TRANSPARENT
         } else {
             t.control_off
         })
+        .hover_brightness(if kind == ButtonKind::Quiet { 0.7 } else { 1.0 })
         .motion(motion::SNAPPY)
         .focusable(true)
         .on_press(on_press)
@@ -222,31 +200,14 @@ pub(crate) fn button(
         )
 }
 
-/// A switch row with a subtitle. The whole row is the switch.
+/// A switch row. The whole row is the switch.
 pub(crate) fn switch_row(
     t: Tok,
     key: &str,
     title: &str,
-    subtitle: Option<&str>,
     on: bool,
     next: impl Fn(bool) -> Action + 'static,
 ) -> El {
-    let mut labels = col().key("labels").gap(2.0).min_w(0.).grow(1.0).child(
-        text(title)
-            .key("title")
-            .font(rune::TextStyle::new(14., 400.))
-            .color(t.text)
-            .wrap(),
-    );
-    if let Some(subtitle) = subtitle {
-        labels = labels.child(
-            text(subtitle)
-                .key("subtitle")
-                .font(type_::LABEL)
-                .color(t.text2)
-                .wrap(),
-        );
-    }
     row()
         .key(key)
         .role("switch")
@@ -254,15 +215,23 @@ pub(crate) fn switch_row(
         .checked(on)
         .focusable(true)
         .w_full()
-        .min_h(44.0)
-        .py(space::S2)
+        .min_h(40.0)
+        .py(space::S1)
         .center_y()
         .justify_between()
         .radius(radius::MD)
         .on_press(move |s: &mut State| {
             s.dispatch(next(!on));
         })
-        .child(labels)
+        .child(
+            text(title)
+                .key("title")
+                .font(rune::TextStyle::new(14., 400.))
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.)
+                .wrap(),
+        )
         .child(switch_visual(t, on).a11y_hidden())
 }
 
@@ -359,28 +328,18 @@ pub(crate) fn segmented_block(
     t: Tok,
     key: &str,
     title: &str,
-    subtitle: Option<&str>,
     options: Vec<(&'static str, Action)>,
     selected: usize,
     width: f32,
 ) -> El {
-    let mut block = col()
+    col()
         .key(key)
         .w_full()
-        .px(space::S3)
+        .px(space::S2)
         .py(6.0)
         .gap(space::S1)
-        .child(text(title).font(type_::BODY).color(t.text));
-    if let Some(subtitle) = subtitle {
-        block = block.child(
-            text(subtitle)
-                .key("subtitle")
-                .font(type_::LABEL)
-                .color(t.text2)
-                .wrap(),
-        );
-    }
-    block.child(segmented(t, key, title, options, selected, width))
+        .child(text(title).font(type_::LABEL).color(t.text2))
+        .child(segmented(t, key, title, options, selected, width))
 }
 
 /// A checkbox row.
@@ -399,7 +358,7 @@ pub(crate) fn check_row(
         .focusable(true)
         .w_full()
         .min_h(34.0)
-        .px(space::S3)
+        .px(space::S2)
         .center_y()
         .gap(space::S2)
         .radius(radius::MD)
@@ -485,7 +444,7 @@ pub(crate) fn scroll_page(children: impl IntoIterator<Item = El>) -> El {
                 .key("pane-body")
                 .w_full()
                 .max_w(660.0)
-                .gap(24.)
+                .gap(space::S3)
                 .children(children),
         )
 }

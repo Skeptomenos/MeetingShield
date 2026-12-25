@@ -3,8 +3,8 @@
 //! Every test drives the real [`Session`]: the real `State`, the real account and calendar
 //! runtimes, the real combined client runtime and the real storage code at a throwaway root.
 //! Only the outside world is replaced, by a synthetic per-client `google::Provider`, a
-//! synthetic calendar transport and a recording opener. No test constructs the production
-//! provider, opens a browser, reads a Keychain, reaches a network or touches a user file.
+//! synthetic calendar transport and a recording opener. The refresh regression runs Google
+//! with an injected store and wire. No test opens a browser, reads Keychain or reaches a network.
 //!
 //! # The contract these tests pin
 //!
@@ -2099,6 +2099,106 @@ fn two_clients_reload_their_saved_secrets_after_a_restart() {
 }
 
 #[test]
+fn legacy_restart_rejects_an_expired_grant_with_and_without_a_client_secret() {
+    use shield_engine::sync::OAuthFailure;
+    for (secret, reason) in [
+        (None, OAuthFailure::InvalidRequestWithoutSecret),
+        (Some(SECRET_A), OAuthFailure::InvalidRequest),
+    ] {
+        let root = TempRoot::new("legacy-expired-refresh");
+        let store = root.store();
+        let mut seed = saved_state();
+        seed.accounts.truncate(1);
+        seed.calendars.truncate(1);
+        seed.seed_google_clients_for_test(&[CLIENT_A], &[(STUDIO, CLIENT_A)]);
+        seed.settings.legacy_google_client = Some(CLIENT_A.into());
+        store.save(&seed).unwrap();
+        let vault = FakeVault::default();
+        if secret.is_some() {
+            vault.seed(CLIENT_A, secret);
+        }
+        let path = store.cache_path();
+        let mut session = Session::with_services(services_over(store, Recorder::default()));
+        session.clients.secrets = Some(Arc::new(vault));
+        session.clients.factory = Some(Box::new(move |config, legacy, owners| {
+            assert!(legacy);
+            assert_eq!(config.has_secret(), secret.is_some());
+            let provider: Arc<dyn Provider> = Arc::new(crate::google::expired_google(
+                config, legacy, owners, STUDIO,
+            )?);
+            Ok((
+                accounts::Runtime::new(provider.clone(), Arc::new(|_| false)),
+                sync::Runtime::from_provider(provider, SyncCache::default(), path.clone()),
+            ))
+        }));
+        let (wake, ready) = mpsc::channel();
+        session.set_sync_wake(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let mut state = session.initial();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.diagnostics.failure(STUDIO).is_none() && Instant::now() < deadline {
+            let _ = ready.recv_timeout(Duration::from_millis(100));
+            poll_after(&mut session, &mut state, 1);
+        }
+        assert_eq!(
+            state.diagnostics.failure(STUDIO),
+            Some(SyncFailure::OAuth {
+                status: Some(400),
+                reason
+            })
+        );
+        assert_eq!(state.diagnostics.last_success(STUDIO), None);
+        assert!(state.account(STUDIO).is_some());
+        let lines = crate::diagnostics::account_lines(&state, STUDIO).join(" ");
+        assert_eq!(lines.contains("Zugangsdaten fehlen"), secret.is_none());
+        assert_eq!(
+            crate::diagnostics::remedy(&state, STUDIO),
+            crate::diagnostics::Remedy::RenewClient
+        );
+        let report = crate::diagnostics::report(&state);
+        assert!(report.contains("http=400"));
+        for marker in [
+            "synthetic-private",
+            "synthetic-expired",
+            CLIENT_A,
+            STUDIO,
+            SECRET_A,
+        ] {
+            assert!(!report.contains(marker) && !lines.contains(marker));
+        }
+        poll_after(&mut session, &mut state, 61);
+        while !crate::diagnostics::report(&state).contains("failures=2")
+            && Instant::now() < deadline
+        {
+            let _ = ready.recv_timeout(Duration::from_millis(100));
+            poll_after(&mut session, &mut state, 1);
+        }
+        assert_eq!(
+            state.diagnostics.failure(STUDIO),
+            Some(SyncFailure::OAuth {
+                status: Some(400),
+                reason
+            })
+        );
+        assert!(crate::diagnostics::report(&state).contains("failures=2"));
+        assert_eq!(state.diagnostics.last_success(STUDIO), None);
+        poll_after(&mut session, &mut state, 61);
+        while state.diagnostics.last_success(STUDIO).is_none() && Instant::now() < deadline {
+            let _ = ready.recv_timeout(Duration::from_millis(100));
+            poll_after(&mut session, &mut state, 1);
+        }
+        assert!(state.diagnostics.last_success(STUDIO).is_some());
+        assert_eq!(state.diagnostics.failure(STUDIO), None);
+        assert!(
+            !crate::diagnostics::account_lines(&state, STUDIO)
+                .join(" ")
+                .contains("JSON")
+        );
+    }
+}
+
+#[test]
 fn a_client_without_a_stored_secret_is_built_without_one_and_its_peer_is_unaffected() {
     let vault = FakeVault::default();
     vault.seed(CLIENT_A, Some(SECRET_A));
@@ -2122,7 +2222,10 @@ fn a_client_without_a_stored_secret_is_built_without_one_and_its_peer_is_unaffec
     );
     let missing = row(&f.state, CLIENT_B);
     let hint = missing.status.as_deref().unwrap_or_default();
-    assert!(hint.contains("Client-Secret fehlt") && hint.contains("JSON"));
+    assert!(
+        !hint.contains("JSON"),
+        "absence alone does not establish a failed grant"
+    );
     assert!(row(&f.state, CLIENT_A).status.is_none());
     assert_eq!(
         f.vault().ids(),
@@ -2492,6 +2595,33 @@ fn closing_preview_commits_registration_and_cancels_cleanup_before_restart() {
     f.wait_for("restored import", |s, _| row(s, CLIENT_A).ready);
     assert!(vault.removes().is_empty());
     assert_eq!(f.fake.last_secret(CLIENT_A), Some(true));
+}
+
+#[test]
+fn resetting_the_settings_keeps_a_denied_delete_for_the_next_start() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    lock(&vault.failing_deletes).insert(CLIENT_A.into());
+    let mut f =
+        Fixture::start_with_vault("delete-reset", saved_state(), Some(vault.clone()), |_| {});
+    recovered(&mut f);
+    remove_studio_client(&mut f);
+    f.wait_for("denied removal", |s, _| {
+        s.warnings.oauth_import.is_some() && vault.removes().len() == 1
+    });
+    f.state.settings.default_lead = 300;
+    f.state.dispatch(Action::RestoreDefaults);
+    let store = f.root.store();
+    f.wait_for("saved reset", |_, _| {
+        let mut disk = State::default();
+        store.load(&mut disk).unwrap();
+        disk.settings.default_lead != 300 && disk.settings.google_client_ids == [CLIENT_B]
+    });
+    f.poll();
+    assert!(vault.holds(CLIENT_A));
+    lock(&vault.failing_deletes).clear();
+    f.restart();
+    f.wait_for("cleanup after the restart", |_, _| !vault.holds(CLIENT_A));
 }
 
 #[test]

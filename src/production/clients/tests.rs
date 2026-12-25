@@ -665,6 +665,25 @@ fn a_new_import_waits_for_durable_storage_and_rejects_overlapping_rotation() {
         h.state.warnings.oauth_import.as_deref(),
         Some(super::IMPORT_APPLIED)
     );
+
+    // While a renewal is being stored, its own row offers no second file.
+    assert!(!h.row(A).importing);
+    h.imports.insert(A.into(), import());
+    h.runtime.poll(&mut h.state, &mut h.imports, true);
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(h.row(A).importing);
+    h.state.dispatch(Action::ReimportGoogleClientJson {
+        client: A.into(),
+        instance: h.instance(A),
+    });
+    assert!(h.state.take_client_commands().is_empty());
+    release.send(()).unwrap();
+    h.wait("renewal", |state| {
+        state
+            .google_clients()
+            .iter()
+            .any(|row| row.ready && !row.importing)
+    });
     assert!(!format!("{:?}", h.state).contains(HOLD));
 }
 

@@ -1021,6 +1021,8 @@ pub struct GoogleClient {
     pub instance: u64,
     /// True only while this client's own sign-in attempt is in progress.
     pub connecting: bool,
+    /// True while this client's imported file is still being stored.
+    pub importing: bool,
     /// The attempt this row may cancel; `None` when nothing is pending.
     pub attempt: Option<u64>,
     /// Safe German feedback for this client. Never a secret, a path or a raw error.
@@ -1283,7 +1285,9 @@ pub struct EditBuffers {
     /// The rendered desktop clients. Ephemeral: [`State::sync_google_clients`] keeps one row per
     /// saved client and copies the saved order.
     pub google_clients: Vec<GoogleClient>,
-    /// True while the add-only manual client entry is disclosed.
+    /// True while the reset of every preference waits for its confirmation.
+    pub pending_defaults: bool,
+    /// True while the add panel is disclosed.
     pub manual_client_open: bool,
     /// Scoped requests the session has not carried out yet, in dispatch order.
     pub client_commands: Vec<ClientCommand>,
@@ -1610,7 +1614,6 @@ pub enum Action {
     RestoreDefaults,
     RetryPersistence,
     PreviewAlert,
-    PreviewMenu,
     ClosePreview,
     CloseSettings,
 }
@@ -2008,6 +2011,7 @@ impl State {
                     label: String::new(),
                     instance: 0,
                     connecting: false,
+                    importing: false,
                     attempt: None,
                     status: None,
                     ready: false,
@@ -2040,6 +2044,7 @@ impl State {
             Some(row) => {
                 row.instance = instance;
                 row.connecting = false;
+                row.importing = false;
                 row.attempt = None;
                 row.status = None;
                 row.ready = false;
@@ -2049,6 +2054,7 @@ impl State {
                 label: String::new(),
                 instance,
                 connecting: false,
+                importing: false,
                 attempt: None,
                 status: None,
                 ready: false,
@@ -2091,6 +2097,7 @@ impl State {
                 label: String::new(),
                 instance,
                 connecting: false,
+                importing: false,
                 attempt: None,
                 status: None,
                 ready: false,
@@ -2108,6 +2115,20 @@ impl State {
             .iter()
             .find(|(account, client)| account == account_id && !client.trim().is_empty())
             .map(|(_, client)| client.as_str())
+    }
+
+    /// Asks before every preference and calendar filter is overwritten.
+    pub(crate) fn ask_to_restore_defaults(&mut self) {
+        self.close_confirmations();
+        self.edit.pending_defaults = true;
+    }
+
+    /// One question at a time: a new one replaces whatever was still being asked.
+    fn close_confirmations(&mut self) {
+        self.edit.pending_defaults = false;
+        self.edit.pending_client_removal = None;
+        self.edit.pending_removal_client = None;
+        self.pending_removal = None;
     }
 
     /// The client whose removal the person is confirming.
@@ -2251,18 +2272,17 @@ impl State {
             .is_some_and(|row| row.ready && !row.connecting && row.attempt.is_none())
     }
 
-    /// True when this exact row may be removed: empty, idle and not already awaiting a dialog.
+    /// True when this exact row may be removed: empty and idle.
     fn client_accepts_removal(&self, id: &str, instance: u64) -> bool {
-        self.pending_removal.is_none()
-            && self.client_row(id, instance).is_some_and(|row| {
-                !row.connecting
-                    && row.attempt.is_none()
-                    && !self
-                        .settings
-                        .google_account_clients
-                        .iter()
-                        .any(|(account, client)| client == id && self.account(account).is_some())
-            })
+        self.client_row(id, instance).is_some_and(|row| {
+            !row.connecting
+                && row.attempt.is_none()
+                && !self
+                    .settings
+                    .google_account_clients
+                    .iter()
+                    .any(|(account, client)| client == id && self.account(account).is_some())
+        })
     }
 
     fn next_client_instance(&mut self) -> u64 {
@@ -2363,6 +2383,7 @@ impl State {
                     // The saved single client is configured already; it needs no recovery.
                     ready: self.settings.has_client_configuration,
                     connecting: false,
+                    importing: false,
                     attempt: None,
                     status: None,
                 });
@@ -2714,6 +2735,13 @@ impl State {
             self.close_fallback_surface(false);
         }
         closed
+    }
+
+    /// Puts away the strip of a meeting that has now opened cleanly. Other strips stay.
+    pub(crate) fn clear_fallback(&mut self, event_id: &str) {
+        self.fallbacks
+            .retain(|strip| strip.state.event_id.as_deref() != Some(event_id));
+        self.close_fallback_surface(true);
     }
 
     fn close_fallback_surface(&mut self, back_to_alert: bool) {
@@ -3355,7 +3383,7 @@ impl State {
                 let Some(row) = self.client_row(&client, instance) else {
                     return;
                 };
-                if row.connecting {
+                if row.connecting || row.importing {
                     return;
                 }
                 self.edit.client_commands.push(ClientCommand::Import {
@@ -3413,6 +3441,7 @@ impl State {
                     return;
                 }
                 // The confirmation captures this exact owner; the commit rechecks it.
+                self.close_confirmations();
                 self.pending_removal = Some(account);
                 self.edit.pending_removal_client = Some((client, instance));
             }
@@ -3420,6 +3449,7 @@ impl State {
                 if !self.client_accepts_removal(&client, instance) {
                     return;
                 }
+                self.close_confirmations();
                 self.edit.pending_client_removal = Some((client, instance));
             }
             Action::ConfirmRemoveGoogleClient { client, instance } => {
@@ -3646,11 +3676,12 @@ impl State {
                     if self.client_row(&client, instance).is_none() {
                         return;
                     }
+                    self.close_confirmations();
                     self.pending_removal = Some(account);
                     self.edit.pending_removal_client = Some((client, instance));
                 } else if !self.scoped_routes() {
+                    self.close_confirmations();
                     self.pending_removal = Some(account);
-                    self.edit.pending_removal_client = None;
                 }
             }
             Action::CancelRemoveAccount => {
@@ -3700,6 +3731,9 @@ impl State {
                     google_account_clients: self.settings.google_account_clients.clone(),
                     legacy_google_client: self.settings.legacy_google_client.clone(),
                     google_clients_migrated: self.settings.google_clients_migrated,
+                    // Secrets still waiting to leave the Keychain are work, not a preference.
+                    pending_secret_deletions: self.settings.pending_secret_deletions.clone(),
+                    staged_secret_imports: self.settings.staged_secret_imports.clone(),
                     ..Settings::default()
                 };
                 self.accounts = accounts;
@@ -3722,7 +3756,6 @@ impl State {
                 self.preview = Preview::Alert;
                 self.effect(Effect::Log("alertPreview"));
             }
-            Action::PreviewMenu => self.effect(Effect::Log("menuPreview")),
             Action::ClosePreview => {
                 self.preview = Preview::Off;
             }
@@ -5362,7 +5395,12 @@ mod tests {
         s.accounts.push(account("a"));
         s.seed_google_clients_for_test(&["first"], &[("a", "first")]);
         s.settings.legacy_google_client = Some("first".into());
+        s.settings.pending_secret_deletions = vec!["removed".into()];
+        s.settings.staged_secret_imports = vec!["staged".into()];
         s.dispatch(Action::RestoreDefaults);
+        // Secrets that still have to leave the Keychain are work, not a preference.
+        assert_eq!(s.settings.pending_secret_deletions, ["removed"]);
+        assert_eq!(s.settings.staged_secret_imports, ["staged"]);
         assert_eq!(s.settings.google_client_ids, vec!["first".to_string()]);
         assert_eq!(
             s.settings.google_account_clients,

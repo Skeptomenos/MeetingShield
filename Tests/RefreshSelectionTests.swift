@@ -33,7 +33,7 @@ struct RefreshSelectionTests {
         #expect(third == nil)
         await first.release.open()
 
-        let latestEntered = await latest.entered.wait(timeout: .seconds(10))
+        let latestEntered = await latest.entered.wait()
         #expect(latestEntered)
         #expect((try? Data(contentsOf: fixture.cache.fileURL)) == baseline)
         let requestsWhileSuspended = await provider.eventRequests
@@ -484,7 +484,8 @@ private actor RefreshSelectionGate {
     private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var timeouts: [UUID: Task<Void, Never>] = [:]
 
-    func wait(timeout: Duration = .seconds(3)) async -> Bool {
+    /// The timeout only stops a hang. The full suite can hold the main actor for several seconds.
+    func wait(timeout: Duration = .seconds(30)) async -> Bool {
         if isOpen { return true }
         let id = UUID()
         return await withTaskCancellationHandler {
@@ -539,7 +540,7 @@ struct ControllerRefreshSelectionTests {
         controller.stop()
         await provider.releaseAll()
         await running.value
-        let restarted = await unexpected.entered.wait()
+        let restarted = await unexpected.entered.wait(timeout: .seconds(3))
 
         #expect(!restarted)
         #expect(await provider.eventRequests == [[fixture.calendarA.id], [fixture.calendarA.id]])
@@ -901,7 +902,7 @@ struct ControllerRefreshSelectionTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldControllerRefreshSelectionTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldControllerRefreshSelectionTests")
             defaults = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)
             settings.update {

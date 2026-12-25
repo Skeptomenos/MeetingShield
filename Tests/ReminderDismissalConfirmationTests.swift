@@ -447,7 +447,7 @@ struct ReminderDismissalConfirmationTests {
 
         init() throws {
             directory = try TestTempDirectory.make()
-            domain = "MeetingShieldDismissalConfirmationTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("MeetingShieldDismissalConfirmationTests")
             _ = try #require(UserDefaults(suiteName: domain))
             settings = AppSettingsStore(domainName: domain)
             settings.update {

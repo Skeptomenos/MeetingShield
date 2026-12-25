@@ -521,7 +521,7 @@ struct GoogleAccountCoverageHealthTests {
 
         init(failCatalog: Bool = false) throws {
             directory = try TestTempDirectory.make()
-            domain = "GoogleAccountCoverageHealthTests.\(UUID().uuidString)"
+            domain = TestPreferences.domain("GoogleAccountCoverageHealthTests")
             settings = AppSettingsStore(domainName: domain)
             cache = EventCacheStore(fileURL: directory.appending(path: "cache.json"))
             let configuration = URLSessionConfiguration.ephemeral

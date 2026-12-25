@@ -1,27 +1,24 @@
-//! Calendars pane: the Google desktop clients, the accounts they own, their calendars, and the
-//! manual client ID entry.
+//! Calendars pane: one card per Google account with its calendars, and one place to add more.
 //!
-//! The pane is the content area under the settings heading: one compact ivory group per desktop
-//! client, one identity row per account inside the group that owns it, one switch per calendar,
-//! and — last — the manual client ID as an add-only entry. The heading owns the global JSON
-//! import and the client-removal dialog; the pane only starts their actions.
+//! A card shows the account, one switch per calendar and — only then — a problem with its fix.
+//! Everything rare sits behind the account's or the calendar's own disclosure. The heading's
+//! “Hinzufügen” opens the one panel that signs in, imports a JSON file or takes a client ID.
 //!
-//! Every provider control is scoped to the client row it appears in. The control path carries
-//! that client's opaque `instance`, so a replaced or removed client cannot receive a press meant
-//! for another row. Account and calendar rows keep their existing keys underneath their group.
-//! An account whose binding names no rendered client is shown separately as “Zuordnung fehlt”;
-//! its provider actions are disabled and its local actions still work.
+//! Accounts stay nested under the desktop client that owns them, although the client itself is
+//! only drawn while it has no account. Every provider control carries that client's opaque
+//! `instance`, so a replaced or removed client cannot receive a press meant for another one.
+//! An account whose binding names no client is listed under “Zuordnung fehlt”, without provider
+//! actions.
 //!
 //! View state for the disclosures is the existing session-only [`crate::state::EditBuffers`]:
 //! `nickname_target` holds the account whose options are open, `alias_target` the calendar's
 //! account scope. Opening seeds that editor's buffer from the saved value; closing only drops
-//! the target, so collapsing the disclosure never saves, clears or resets anything. The pane
-//! mutates those two fields directly: they are view state, not persisted settings, and no
-//! [`Action`] exists for a disclosure that changes nothing else. Reported as a contract gap.
+//! the target, so collapsing never saves, clears or resets anything.
 
 use rune::tok::{motion, radius, space, type_};
 use rune::{El, col, el, row, text, text_input};
 
+use crate::diagnostics::Remedy;
 use crate::state::{Action, Busy, Calendar, DisplayMode, EventType, GoogleClient, Rsvp, State};
 use crate::ui::on;
 
@@ -30,11 +27,12 @@ use super::controls::{
 };
 
 /// The width the disclosed option strips take inside the content area.
-const STRIP_WIDTH: f32 = 440.0;
+const STRIP_WIDTH: f32 = 488.0;
 /// One calendar row, as in the reference list.
-const ROW_HEIGHT: f32 = 44.0;
-/// The corner radius of one client's grouped rows.
-const GROUP_RADIUS: f32 = 10.0;
+const ROW_HEIGHT: f32 = 34.0;
+/// Keeps a row's hover shape off the card's border; row and inset add up to `space::S3`.
+const CARD_INSET: f32 = 4.0;
+const ROW_INSET: f32 = space::S3 - CARD_INSET;
 
 pub(crate) fn view(state: &State, p: Tok) -> El {
     let mut blocks: Vec<El> = Vec::new();
@@ -45,7 +43,10 @@ pub(crate) fn view(state: &State, p: Tok) -> El {
     }
     let clients = state.google_clients();
     let unbound = unbound_accounts(state, &clients);
-    if clients.is_empty() && unbound.is_empty() {
+    if state.edit.manual_client_open {
+        blocks.push(add_panel(state, p, &clients));
+    }
+    if clients.is_empty() && unbound.is_empty() && !state.edit.manual_client_open {
         blocks.push(empty(p));
     }
     for client in &clients {
@@ -54,8 +55,6 @@ pub(crate) fn view(state: &State, p: Tok) -> El {
     if !unbound.is_empty() {
         blocks.push(unbound_group(state, p, &unbound));
     }
-    // The manual entry stays last and add-only: it never edits or clears an existing client.
-    blocks.push(manual(state, p));
     // The page hands the pane the height left under the heading. The pane scrolls inside it.
     col()
         .key("calendars-pane")
@@ -66,7 +65,7 @@ pub(crate) fn view(state: &State, p: Tok) -> El {
         .child(controls::scroll_page([col()
             .key("calendars-body")
             .w_full()
-            .gap(space::S3)
+            .gap(space::S2)
             .children(blocks)]))
 }
 
@@ -89,31 +88,136 @@ fn import_feedback(p: Tok, message: &str) -> El {
         )
 }
 
-/// A pane with no client and no account yet: what appears here, and what to do first.
+/// A pane with no client and no account yet: the one thing to do first.
 fn empty(p: Tok) -> El {
     col()
         .key("no-accounts")
         .w_full()
         .pt(space::S6)
-        .pb(space::S6)
-        .gap(space::S2)
+        .gap(space::S3)
+        .items_start()
         .child(
-            text("Deine Kalender erscheinen hier")
+            text("Wähle die JSON-Datei deiner Google-Desktop-App.")
                 .key("no-accounts-title")
                 .font(rune::TextStyle::new(15.0, 550.0))
                 .color(p.text)
                 .wrap(),
         )
-        .child(caption(
-            p,
-            "no-accounts-hint",
-            "Wähle die JSON-Datei der Google-Desktop-App. Verbinde dann dein Konto über „+ Konto“.",
-        ))
+        .child(import_button(p, "first-json", ButtonKind::Primary))
         .child(caption(
             p,
             "client-privacy",
-            "Meeting Shield speichert die Zugangsdaten pro Client im macOS-Schlüsselbund. Für bestehende Clients ohne gespeicherte Zugangsdaten wähle einmal „JSON erneuern“.",
+            "Zugangsdaten bleiben im macOS-Schlüsselbund.",
         ))
+}
+
+fn import_button(p: Tok, key: &str, kind: ButtonKind) -> El {
+    controls::button(
+        p,
+        key,
+        "JSON-Datei wählen…",
+        |s: &mut State| {
+            s.edit.manual_client_open = false;
+            s.dispatch(Action::ImportGoogleClientJson);
+        },
+        kind,
+    )
+}
+
+/// Opens or closes the add panel, which leads the page. A typed client ID survives closing.
+pub(super) fn toggle_add(s: &mut State, tx: &mut rune::Tx) {
+    s.edit.manual_client_open = !s.edit.manual_client_open;
+    tx.scroll_to_instant("settings-scroll", 0., 0.);
+}
+
+/// Everything that adds an account or a client, in one place.
+///
+/// The manual client ID is add-only: it never edits or clears an existing client. A blank field
+/// is inert and a duplicate is idempotent, both in the backend.
+fn add_panel(state: &State, p: Tok, clients: &[GoogleClient]) -> El {
+    let bound: Vec<(&GoogleClient, String)> = clients
+        .iter()
+        .filter_map(|client| {
+            // A client without an account carries its own button on its card.
+            let account = state
+                .accounts
+                .iter()
+                .find(|a| state.account_client_id(&a.id) == Some(client.id.as_str()))?;
+            Some((client, account.display_identity()))
+        })
+        .collect();
+    let several = bound.len() > 1;
+    let mut rows: Vec<El> = bound
+        .into_iter()
+        .map(|(client, owner)| {
+            let title = if several {
+                format!("Konto mit Zugang von {owner}")
+            } else {
+                "Weiteres Konto".to_owned()
+            };
+            controls::row_with(
+                p,
+                &format!("client-{}-add-row", client.instance),
+                &title,
+                add_button(p, client),
+            )
+        })
+        .collect();
+    rows.push(controls::row_with(
+        p,
+        "import-row",
+        "Neuer Google-Zugang",
+        import_button(p, "import-desktop-json", ButtonKind::Quiet),
+    ));
+    rows.push(client_id_row(state, p));
+    controls::group(p, "add-panel", rows)
+}
+
+fn client_id_row(state: &State, p: Tok) -> El {
+    row()
+        .key("client-id-row")
+        .w_full()
+        .min_h(40.0)
+        .gap(space::S3)
+        .center_y()
+        .child(field(
+            text_input(&state.edit.google_client_id, type_::BODY)
+                .key("google-client-field")
+                .label("OAuth-Desktop-Client-ID hinzufügen")
+                .placeholder("Client-ID ohne JSON-Datei", p.text2)
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|s: &mut State| &mut s.edit.google_client_id)
+                .on_submit(|s: &mut State, _| {
+                    let value = s.edit.google_client_id.text.clone();
+                    s.dispatch(Action::AddGoogleClient(value));
+                }),
+            p,
+        ))
+        .child(
+            controls::button(
+                p,
+                "save-client-id",
+                "Hinzufügen",
+                |s: &mut State| {
+                    let value = s.edit.google_client_id.text.clone();
+                    s.dispatch(Action::AddGoogleClient(value));
+                },
+                ButtonKind::Quiet,
+            )
+            .label("Client hinzufügen"),
+        )
+}
+
+/// The one look of a text field in this pane.
+fn field(input: El, p: Tok) -> El {
+    input
+        .h(28.0)
+        .px(space::S2)
+        .py(5.0)
+        .fill(p.bg)
+        .border(1.0, p.border)
+        .radius(6.0)
 }
 
 /// Accounts whose binding names no rendered client, including a removed or replaced one.
@@ -131,69 +235,91 @@ fn unbound_accounts<'a>(
         .collect()
 }
 
-/// One desktop client, its own accounts and calendars, and the actions scoped to it.
+/// One desktop client: the cards of its accounts, or its own card while it has none.
 fn client_group(state: &State, p: Tok, client: &GoogleClient) -> El {
     let instance = client.instance;
-    let accounts: Vec<&crate::state::Account> = state
+    let mut rows: Vec<El> = state
         .accounts
         .iter()
         .filter(|account| state.account_client_id(&account.id) == Some(client.id.as_str()))
+        .map(|account| account_group(state, p, account, Some(client)))
         .collect();
-    let mut rows: Vec<El> = vec![client_header(p, client)];
+    if rows.is_empty() {
+        rows.push(empty_client(p, client));
+    }
+    // An attempt belongs to the client, not to one of its accounts, so it leads the cards.
     if let Some(status) = client_status(client) {
-        rows.push(client_status_row(p, client, status));
+        rows.insert(0, client_status_row(p, client, status));
     }
-    if accounts.is_empty() {
-        rows.push(client_empty_hint(p, client));
-    } else {
-        rows.extend(
-            accounts
-                .iter()
-                .map(|account| account_group(state, p, account, Some(client))),
-        );
-    }
-    rows.push(client_actions(p, client, accounts.is_empty()));
     col()
         .key(format!("client-{instance}"))
         .w_full()
-        .gap(0.0)
-        .py(space::S2)
-        .fill(p.panel)
-        .border(1.0, p.border)
-        .radius(GROUP_RADIUS)
+        .gap(space::S2)
         .children(rows)
 }
 
-/// The client's name, with a short public hint that tells two clients apart.
-fn client_header(p: Tok, client: &GoogleClient) -> El {
+/// A client nobody signed in with yet: its name and what can be done with it.
+fn empty_client(p: Tok, client: &GoogleClient) -> El {
     let instance = client.instance;
-    let hint = client_hint(&client.id);
-    let mut labels = row().center_y().gap(space::S2).grow(1.0).min_w(0.0).child(
-        text(visible_name(client))
-            .key(format!("client-{instance}-name"))
-            .font(rune::TextStyle::new(15.0, 600.0))
-            .color(p.text)
-            .truncate(),
-    );
-    if !hint.is_empty() {
-        // The public client ID is not a secret, but it is never a key or a full string here.
-        labels = labels.child(
-            text(hint)
-                .key(format!("client-{instance}-id"))
-                .font(type_::LABEL)
-                .color(p.text2)
-                .truncate(),
-        );
-    }
-    row()
-        .key(format!("client-{instance}-header"))
-        .w_full()
-        .px(space::S3)
-        .pt(space::S2)
-        .pb(space::S2)
-        .center_y()
+    let mut actions = row()
+        .key(format!("client-{instance}-actions"))
         .gap(space::S3)
-        .child(labels)
+        .center_y()
+        .child(add_button(p, client))
+        .child(renew_button(p, &format!("client-{instance}-renew"), client));
+    // Only an empty client without pending work can be removed, and never by cascade.
+    if !client.connecting && client.attempt.is_none() {
+        actions = actions.child(controls::button(
+            p,
+            &format!("client-{instance}-remove"),
+            "Entfernen…",
+            on(Action::RemoveGoogleClient {
+                client: client.id.clone(),
+                instance,
+            }),
+            ButtonKind::Quiet,
+        ));
+    }
+    controls::panel(
+        p,
+        row()
+            .key(format!("client-{instance}-card"))
+            .w_full()
+            .min_h(40.0)
+            .px(space::S3)
+            .gap(space::S3)
+            .center_y()
+            .child(
+                text(visible_name(client))
+                    .key(format!("client-{instance}-name"))
+                    .font(rune::TextStyle::new(14.0, 600.0))
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(actions),
+    )
+}
+
+/// Signs in one more account with exactly this client.
+fn add_button(p: Tok, client: &GoogleClient) -> El {
+    let (id, instance) = (client.id.clone(), client.instance);
+    controls::button(
+        p,
+        &format!("client-{instance}-add"),
+        "Verbinden",
+        move |s: &mut State| {
+            s.edit.manual_client_open = false;
+            s.dispatch(Action::AddAccountForClient {
+                client: id.clone(),
+                instance,
+            });
+        },
+        ButtonKind::Quiet,
+    )
+    .label("Konto verbinden")
+    .disabled(!client.ready || client.connecting)
 }
 
 /// The safe feedback this client's own attempt produced, while it is recent.
@@ -201,124 +327,48 @@ fn client_status(client: &GoogleClient) -> Option<String> {
     match client.status.as_deref() {
         Some(status) if !status.trim().is_empty() => Some(status.to_string()),
         _ if client.connecting => Some("Warte auf die Google-Anmeldung…".to_string()),
-        _ if !client.ready => Some("Noch nicht bereit. Fehlen die Zugangsdaten im Schlüsselbund, wähle einmal „JSON erneuern“.".into()),
+        _ if !client.ready => Some("Noch nicht bereit. Bei Bedarf JSON erneuern.".into()),
         _ => None,
     }
 }
 
 fn client_status_row(p: Tok, client: &GoogleClient, status: String) -> El {
-    text(status)
-        .key(format!("client-{}-status", client.instance))
-        .w_full()
-        .px(space::S3)
-        .pb(space::S1)
-        .font(type_::LABEL)
-        .color(p.text2)
-        .wrap()
-}
-
-fn client_empty_hint(p: Tok, client: &GoogleClient) -> El {
-    caption(
-        p,
-        &format!("client-{}-empty", client.instance),
-        "Noch kein Konto verbunden.",
-    )
-    .px(space::S3)
-    .pb(space::S1)
-}
-
-/// The provider actions of exactly one client. Another client's work never disables them.
-fn client_actions(p: Tok, client: &GoogleClient, empty: bool) -> El {
     let instance = client.instance;
-    let mut actions = row()
-        .key(format!("client-{instance}-actions"))
+    let line = row()
+        .key(format!("client-{instance}-status-row"))
         .w_full()
         .px(space::S3)
-        .pb(space::S1)
         .gap(space::S3)
         .center_y()
-        // Long German labels wrap instead of pushing a control past the group's edge.
-        .flex_wrap();
-    // Keep the full action name for assistive technology.
-    let add = {
-        let id = client.id.clone();
-        controls::button(
-            p,
-            &format!("client-{instance}-add"),
-            "+ Konto",
-            move |s: &mut State| {
-                s.dispatch(Action::AddAccountForClient {
-                    client: id.clone(),
-                    instance,
-                });
-            },
-            ButtonKind::Quiet,
-        )
-        .label("Konto hinzufügen")
-    };
-    actions = actions.child(if client.ready && !client.connecting {
-        add
-    } else {
-        add.disabled(true)
-    });
-    let renew = {
-        let id = client.id.clone();
-        controls::button(
-            p,
-            &format!("client-{instance}-renew"),
-            "JSON erneuern",
-            move |s: &mut State| {
-                s.dispatch(Action::ReimportGoogleClientJson {
-                    client: id.clone(),
-                    instance,
-                });
-            },
-            ButtonKind::Quiet,
-        )
-    };
-    actions = actions.child(if client.connecting {
-        renew.disabled(true)
-    } else {
-        renew
-    });
-    if let Some(attempt) = client.attempt {
-        let id = client.id.clone();
-        // A new attempt may replace the old one between pointer down and release.
-        actions = actions.child(
-            row()
-                .key(format!("attempt-{attempt}"))
-                .child(controls::button(
-                    p,
-                    &format!("client-{instance}-cancel"),
-                    "Anmeldung abbrechen",
-                    move |s: &mut State| {
-                        s.dispatch(Action::CancelClientConnect {
-                            client: id.clone(),
-                            instance,
-                            attempt,
-                        });
-                    },
-                    ButtonKind::Quiet,
-                )),
+        .child(
+            text(status)
+                .key(format!("client-{instance}-status"))
+                .grow(1.0)
+                .min_w(0.0)
+                .font(type_::LABEL)
+                .color(p.text2)
+                .wrap(),
         );
-    }
-    // Only an empty client without pending work can be removed, and never by cascade.
-    if empty && !client.connecting && client.attempt.is_none() {
-        let id = client.id.clone();
-        actions = actions.child(controls::button(
-            p,
-            &format!("client-{instance}-remove"),
-            "Client entfernen",
-            move |s: &mut State| {
-                s.dispatch(Action::RemoveGoogleClient {
-                    client: id.clone(),
+    let Some(attempt) = client.attempt else {
+        return line;
+    };
+    // A new attempt may replace the old one between pointer down and release.
+    line.child(
+        row().key(format!("attempt-{attempt}")).child(
+            controls::button(
+                p,
+                &format!("client-{instance}-cancel"),
+                "Abbrechen",
+                on(Action::CancelClientConnect {
+                    client: client.id.clone(),
                     instance,
-                });
-            },
-            ButtonKind::Destructive,
-        ));
-    }
-    actions
+                    attempt,
+                }),
+                ButtonKind::Quiet,
+            )
+            .label("Anmeldung abbrechen"),
+        ),
+    )
 }
 
 /// The visible name of one desktop client, for its removal dialog.
@@ -364,43 +414,25 @@ fn client_hint(id: &str) -> String {
 
 /// Accounts without a usable binding, kept visible and locally editable.
 fn unbound_group(state: &State, p: Tok, accounts: &[&crate::state::Account]) -> El {
-    let mut rows: Vec<El> = vec![
-        col()
-            .key("unbound-header")
-            .w_full()
-            .px(space::S3)
-            .pt(space::S2)
-            .pb(space::S1)
-            .gap(2.0)
-            .child(
-                text("Zuordnung fehlt")
-                    .key("unbound-title")
-                    .font(rune::TextStyle::new(15.0, 600.0))
-                    .color(p.text),
-            )
-            .child(caption(
-                p,
-                "unbound-hint",
-                "Ohne Client ist keine Anmeldung möglich.",
-            )),
-    ];
-    rows.extend(
-        accounts
-            .iter()
-            .map(|account| account_group(state, p, account, None)),
-    );
     col()
         .key("unbound")
         .w_full()
-        .gap(0.0)
-        .py(space::S2)
-        .fill(p.panel)
-        .border(1.0, p.border)
-        .radius(GROUP_RADIUS)
-        .children(rows)
+        .gap(space::S2)
+        .child(
+            text("Zuordnung fehlt")
+                .key("unbound-title")
+                .px(space::S3)
+                .font(type_::LABEL)
+                .color(p.warning),
+        )
+        .children(
+            accounts
+                .iter()
+                .map(|account| account_group(state, p, account, None)),
+        )
 }
 
-/// One account inside the group that owns it.
+/// One account's card.
 fn account_group(
     state: &State,
     p: Tok,
@@ -409,24 +441,30 @@ fn account_group(
 ) -> El {
     let id = account.id.clone();
     let mut rows: Vec<El> = vec![account_identity(state, p, account)];
-    let diagnosis = crate::diagnostics::account_lines(state, &id);
-    if !diagnosis.is_empty() {
-        let failed = state.diagnostics.failure(&id).is_some();
+    // A healthy account needs no line of its own; a problem comes with its fix beside it.
+    if account.enabled
+        && state.diagnostics.failure(&id).is_some()
+        && let Some(problem) = crate::diagnostics::account_lines(state, &id)
+            .into_iter()
+            .next()
+    {
         rows.push(
-            col()
-                .key(format!("account-{id}-diagnosis"))
+            row()
+                .key(format!("account-{id}-problem"))
                 .w_full()
-                .px(space::S3)
-                .pb(space::S1)
-                .gap(2.)
-                .children(diagnosis.into_iter().enumerate().map(|(index, line)| {
-                    text(line)
-                        .key(format!("account-{id}-diagnosis-{index}"))
-                        .w_full()
+                .px(ROW_INSET)
+                .gap(space::S3)
+                .center_y()
+                .child(
+                    text(problem)
+                        .key(format!("account-{id}-diagnosis-0"))
                         .font(type_::LABEL)
-                        .color(if failed { p.warning } else { p.text2 })
-                        .wrap()
-                })),
+                        .color(p.warning)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .children(client.and_then(|client| remedy_button(state, p, &id, client))),
         );
     }
     if state.edit.nickname_target.as_deref() == Some(id.as_str()) {
@@ -440,8 +478,8 @@ fn account_group(
         .collect();
     if calendars.is_empty() {
         rows.push(
-            caption(p, "no-calendars", "Keine Kalender verfügbar.")
-                .px(space::S3)
+            caption(p, "no-calendars", "Keine Kalender")
+                .px(ROW_INSET)
                 .py(space::S1),
         );
     }
@@ -459,11 +497,54 @@ fn account_group(
             ));
         }
     }
-    col()
-        .key(format!("account-group-{id}"))
-        .w_full()
-        .gap(0.0)
-        .children(rows)
+    controls::panel(
+        p,
+        col()
+            .key(format!("account-group-{id}"))
+            .w_full()
+            .px(CARD_INSET)
+            .gap(0.0)
+            .children(rows),
+    )
+}
+
+/// The one press that resolves this account's failure, if a press can.
+fn remedy_button(state: &State, p: Tok, account: &str, client: &GoogleClient) -> Option<El> {
+    let key = format!("account-{account}-fix");
+    match crate::diagnostics::remedy(state, account) {
+        Remedy::RenewClient => Some(renew_button(p, &key, client)),
+        Remedy::Reconnect => Some(reconnect_button(p, &key, client, account)),
+        Remedy::None => None,
+    }
+}
+
+fn renew_button(p: Tok, key: &str, client: &GoogleClient) -> El {
+    controls::button(
+        p,
+        key,
+        "JSON erneuern",
+        on(Action::ReimportGoogleClientJson {
+            client: client.id.clone(),
+            instance: client.instance,
+        }),
+        ButtonKind::Quiet,
+    )
+    .disabled(client.connecting || client.importing)
+}
+
+fn reconnect_button(p: Tok, key: &str, client: &GoogleClient, account: &str) -> El {
+    controls::button(
+        p,
+        key,
+        "Erneut verbinden",
+        on(Action::ReconnectClientAccount {
+            client: client.id.clone(),
+            instance: client.instance,
+            account: account.to_owned(),
+        }),
+        ButtonKind::Quiet,
+    )
+    .disabled(!client.ready || client.connecting)
 }
 
 /// The account's identity line, which discloses its options.
@@ -481,7 +562,7 @@ fn account_identity(state: &State, p: Tok, account: &crate::state::Account) -> E
         .child(
             text(name.clone())
                 .key(format!("account-{id}-name"))
-                .font(rune::TextStyle::new(16., 600.0).tracking(-0.3))
+                .font(rune::TextStyle::new(14., 600.0))
                 .color(p.text)
                 .truncate(),
         );
@@ -494,16 +575,12 @@ fn account_identity(state: &State, p: Tok, account: &crate::state::Account) -> E
                 .truncate(),
         );
     }
-    if account.email.trim().is_empty() || !account.enabled {
+    if !account.enabled {
         labels = labels.child(
-            text(if account.enabled {
-                "Aktiv"
-            } else {
-                "Konto pausiert"
-            })
-            .key(format!("account-{id}-status"))
-            .font(type_::LABEL)
-            .color(p.text2),
+            text("Pausiert")
+                .key(format!("account-{id}-status"))
+                .font(type_::LABEL)
+                .color(p.text2),
         );
     }
     let label = if identity == name {
@@ -518,9 +595,8 @@ fn account_identity(state: &State, p: Tok, account: &crate::state::Account) -> E
         .expanded(open)
         .focusable(true)
         .w_full()
-        .h(34.)
-        .pb(7.)
-        .px(space::S3)
+        .h(ROW_HEIGHT)
+        .px(ROW_INSET)
         .gap(space::S2)
         .center_y()
         .radius(radius::MD)
@@ -557,7 +633,7 @@ fn calendar_row(
         .min_h(ROW_HEIGHT)
         .center_y()
         .gap(12.)
-        .px(space::S3)
+        .px(ROW_INSET)
         .radius(radius::MD)
         .hover(p.track)
         .motion(motion::SNAPPY)
@@ -568,6 +644,8 @@ fn calendar_row(
                 .key(format!("calendar-{selector}-name"))
                 .font(rune::TextStyle::new(14.0, 400.0))
                 .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
         )
         .child(disclosure(p, open));
@@ -575,7 +653,7 @@ fn calendar_row(
     row()
         .key(format!("calendar-{selector}-row"))
         .w_full()
-        .pr(space::S3)
+        .pr(ROW_INSET)
         .min_h(ROW_HEIGHT)
         .center_y()
         .child(trigger)
@@ -607,116 +685,110 @@ fn account_options(
     let id = account.id.clone();
     let enabled = account.enabled;
     let account_id = id.clone();
-    let toggle = controls::switch_row(
-        p,
-        &format!("account-{id}-enabled"),
-        "Dieses Konto verwenden",
-        Some("Pausieren behält die Kalenderauswahl für später."),
-        enabled,
-        move |on| Action::SetAccountEnabled {
-            account: account_id.clone(),
-            enabled: on,
-        },
-    );
-    let local = col()
+    let mut body = col()
         .key(format!("account-{id}-advanced"))
         .w_full()
-        .pb(space::S2)
-        .gap(0.0)
-        .child(toggle)
+        .px(ROW_INSET)
+        .pb(space::S1)
+        .child(controls::switch_row(
+            p,
+            &format!("account-{id}-enabled"),
+            "Konto verwenden",
+            enabled,
+            move |on| Action::SetAccountEnabled {
+                account: account_id.clone(),
+                enabled: on,
+            },
+        ))
         .child(name_editor(state, p));
-    let Some(client) = client else {
-        return local;
-    };
-    let reconnect = controls::button(
-        p,
-        &format!("reconnect-account-{id}"),
-        "Erneut verbinden",
-        crate::ui::on(Action::ReconnectClientAccount {
-            client: client.id.clone(),
-            instance: client.instance,
-            account: id.clone(),
-        }),
-        ButtonKind::Quiet,
-    )
-    .disabled(!client.ready || client.connecting);
-    local
-        .child(
-            row()
-                .key("account-actions")
-                .w_full()
-                .px(space::S3)
-                .py(space::S1)
-                .gap(space::S2)
-                .center_y()
-                .child(reconnect)
-                .child(controls::button(
-                    p,
-                    &format!("remove-account-{id}"),
-                    "Konto entfernen…",
-                    crate::ui::on(Action::RemoveClientAccount {
-                        client: client.id.clone(),
-                        instance: client.instance,
-                        account: id.clone(),
-                    }),
-                    ButtonKind::Quiet,
-                )),
-        )
-        .child(
-            caption(
-                p,
-                "account-actions-hint",
-                "Wenn du das Konto entfernst, bleiben deine Google-Kalender unverändert.",
-            )
-            .px(space::S3),
-        )
+    if let Some(client) = client {
+        // The card already offers this beside the problem.
+        let offered = crate::diagnostics::remedy(state, &id);
+        body =
+            body.child(
+                row()
+                    .key("account-actions")
+                    .w_full()
+                    .min_h(36.0)
+                    .gap(16.0)
+                    .center_y()
+                    .children((offered != Remedy::Reconnect).then(|| {
+                        reconnect_button(p, &format!("reconnect-account-{id}"), client, &id)
+                    }))
+                    .children((offered != Remedy::RenewClient).then(|| {
+                        renew_button(p, &format!("client-{}-renew", client.instance), client)
+                    }))
+                    .child(controls::button(
+                        p,
+                        &format!("remove-account-{id}"),
+                        "Entfernen…",
+                        on(Action::RemoveClientAccount {
+                            client: client.id.clone(),
+                            instance: client.instance,
+                            account: id.clone(),
+                        }),
+                        ButtonKind::Quiet,
+                    )),
+            );
+    }
+    if enabled && let Some(refreshed) = crate::diagnostics::account_lines(state, &id).pop() {
+        body = body.child(caption(p, &format!("account-{id}-refreshed"), &refreshed).pb(space::S1));
+    }
+    body
 }
 
 fn name_editor(state: &State, p: Tok) -> El {
+    editor_row(
+        p,
+        "nickname-editor",
+        text_input(&state.edit.account_nickname, type_::BODY)
+            .key("nickname-field")
+            .label("Kontoname")
+            .on_edit(|s: &mut State| &mut s.edit.account_nickname)
+            .on_submit(|s: &mut State, _| save_nickname(s)),
+        ("save-nickname", save_nickname),
+        ("clear-nickname", Action::ClearNickname),
+    )
+}
+
+fn save_nickname(s: &mut State) {
+    let value = s.edit.account_nickname.text.clone();
+    s.dispatch(Action::CommitNickname(value));
+}
+
+/// A display name with its two actions, for an account or a calendar.
+fn editor_row(
+    p: Tok,
+    key: &str,
+    input: El,
+    save: (&str, fn(&mut State)),
+    clear: (&str, Action),
+) -> El {
     row()
-        .key("nickname-editor")
+        .key(key)
         .w_full()
-        .px(space::S3)
-        .py(space::S1)
-        .gap(space::S2)
+        .min_h(40.0)
+        .gap(space::S3)
         .center_y()
         .child(
-            text("Kontoname")
+            text("Name")
                 .key("label")
-                .font(type_::LABEL)
-                .color(p.text2),
+                .font(rune::TextStyle::new(14., 400.))
+                .color(p.text),
         )
-        .child(
-            text_input(&state.edit.account_nickname, type_::BODY)
-                .key("nickname-field")
-                .label("Kontoname")
-                .h(28.0)
-                .w(180.0)
-                .px(space::S2)
-                .fill(p.panel)
-                .border(1.0, p.border)
-                .radius(6.0)
-                .on_edit(|s: &mut State| &mut s.edit.account_nickname)
-                .on_submit(|s: &mut State, _| {
-                    let value = s.edit.account_nickname.text.clone();
-                    s.dispatch(Action::CommitNickname(value));
-                }),
-        )
+        .child(field(input.grow(1.0).min_w(0.0), p))
         .child(controls::button(
             p,
-            "save-nickname",
+            save.0,
             "Speichern",
-            |s: &mut State| {
-                let value = s.edit.account_nickname.text.clone();
-                s.dispatch(Action::CommitNickname(value));
-            },
-            ButtonKind::Primary,
+            save.1,
+            ButtonKind::Quiet,
         ))
         .child(controls::button(
             p,
-            "clear-nickname",
+            clear.0,
             "Zurücksetzen",
-            on(Action::ClearNickname),
+            on(clear.1),
             ButtonKind::Quiet,
         ))
 }
@@ -736,7 +808,7 @@ fn calendar_options(state: &State, p: Tok, calendar: &Calendar, selector: &str) 
         .child(controls::check_row(
             p,
             &format!("calendar-{selector}-all-day"),
-            "Ganztägige Termine einbeziehen",
+            "Ganztägige Termine",
             calendar.options.include_all_day,
             {
                 let id = id.clone();
@@ -770,71 +842,29 @@ fn calendar_options(state: &State, p: Tok, calendar: &Calendar, selector: &str) 
                 .font(type_::LABEL)
                 .color(p.accent)
                 .wrap()
-                .px(space::S3),
+                .px(ROW_INSET),
         );
     }
-    body.child(
-        caption(
-            p,
-            "calendar-kind",
-            if calendar.primary {
-                "Primärer Kalender"
-            } else {
-                "Kalender"
-            },
-        )
-        .px(space::S3),
-    )
-    .child(alias_editor(state, p))
+    body.child(alias_editor(state, p).px(ROW_INSET))
 }
 
 fn alias_editor(state: &State, p: Tok) -> El {
-    row()
-        .key("alias-editor")
-        .w_full()
-        .px(space::S3)
-        .py(space::S1)
-        .gap(space::S2)
-        .center_y()
-        .child(
-            text("Anzeigename")
-                .key("label")
-                .font(type_::LABEL)
-                .color(p.text2),
-        )
-        .child(
-            text_input(&state.edit.calendar_alias, type_::BODY)
-                .key("alias-field")
-                .label("Anzeigename")
-                .h(28.0)
-                .w(180.0)
-                .px(space::S2)
-                .fill(p.panel)
-                .border(1.0, p.border)
-                .radius(6.0)
-                .on_edit(|s: &mut State| &mut s.edit.calendar_alias)
-                .on_submit(|s: &mut State, _| {
-                    let value = s.edit.calendar_alias.text.clone();
-                    s.dispatch(Action::CommitCalendarAlias(value));
-                }),
-        )
-        .child(controls::button(
-            p,
-            "save-alias",
-            "Speichern",
-            |s: &mut State| {
-                let value = s.edit.calendar_alias.text.clone();
-                s.dispatch(Action::CommitCalendarAlias(value));
-            },
-            ButtonKind::Primary,
-        ))
-        .child(controls::button(
-            p,
-            "clear-alias",
-            "Zurücksetzen",
-            on(Action::ClearCalendarAlias),
-            ButtonKind::Quiet,
-        ))
+    editor_row(
+        p,
+        "alias-editor",
+        text_input(&state.edit.calendar_alias, type_::BODY)
+            .key("alias-field")
+            .label("Anzeigename")
+            .on_edit(|s: &mut State| &mut s.edit.calendar_alias)
+            .on_submit(|s: &mut State, _| save_alias(s)),
+        ("save-alias", save_alias),
+        ("clear-alias", Action::ClearCalendarAlias),
+    )
+}
+
+fn save_alias(s: &mut State) {
+    let value = s.edit.calendar_alias.text.clone();
+    s.dispatch(Action::CommitCalendarAlias(value));
 }
 
 fn mode_control(p: Tok, calendar: &Calendar, selector: &str) -> El {
@@ -857,7 +887,6 @@ fn mode_control(p: Tok, calendar: &Calendar, selector: &str) -> El {
         p,
         &format!("calendar-{selector}-mode"),
         "Modus",
-        None,
         options,
         selected,
         STRIP_WIDTH,
@@ -902,7 +931,6 @@ fn lead_override(p: Tok, calendar: &Calendar, selector: &str) -> El {
         p,
         &format!("calendar-{selector}-lead"),
         "Erinnern vor",
-        Some("Überschreibt die Vorlaufzeit für diesen Kalender."),
         options,
         selected,
         STRIP_WIDTH,
@@ -967,7 +995,7 @@ fn filter_group_busy(p: Tok, calendar: &Calendar, selector: &str) -> El {
             },
         )
     });
-    filter_block(p, selector, "busy", "Beschäftigt-Status", chips)
+    filter_block(p, selector, "busy", "Status", chips)
 }
 
 fn filter_block(
@@ -980,7 +1008,7 @@ fn filter_block(
     col()
         .key(format!("calendar-{selector}-{kind}"))
         .w_full()
-        .px(space::S3)
+        .px(ROW_INSET)
         .py(space::S1)
         .gap(4.0)
         .child(text(title).key("label").font(type_::LABEL).color(p.text2))
@@ -1015,79 +1043,6 @@ fn busy_label(busy: Busy) -> &'static str {
         Busy::Free => "Frei",
         Busy::Unknown => "Unbekannt",
     }
-}
-
-/// The manual client ID: an add-only entry for one more desktop client.
-///
-/// It dispatches [`Action::AddGoogleClient`] and never edits or clears an existing client. A
-/// blank field is inert and a duplicate is idempotent, both in the backend.
-fn manual(state: &State, p: Tok) -> El {
-    let open = state.edit.manual_client_open;
-    let section = col().key("developer").w_full().gap(4.0).child(
-        row()
-            .key("developer-toggle")
-            .role("button")
-            .label("Client-ID eingeben")
-            .expanded(open)
-            .focusable(true)
-            .center_y()
-            .h(30.)
-            .gap(space::S2)
-            .radius(radius::MD)
-            .hover(p.track)
-            .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                s.edit.manual_client_open = !s.edit.manual_client_open;
-                if s.edit.manual_client_open {
-                    tx.scroll_to_bottom_instant("settings-scroll");
-                    tx.focus("google-client-field", true);
-                }
-            })
-            .child(disclosure(p, open))
-            .child(
-                text("Client-ID eingeben")
-                    .font(type_::BODY)
-                    .color(p.text2)
-                    .a11y_hidden(),
-            ),
-    );
-    if !open {
-        return section;
-    }
-    section.child(
-        row()
-            .key("developer-row")
-            .w_full()
-            .gap(space::S2)
-            .center_y()
-            .child(
-                text_input(&state.edit.google_client_id, type_::BODY)
-                    .key("google-client-field")
-                    .label("OAuth-Desktop-Client-ID hinzufügen")
-                    .help("Gib die öffentliche Client-ID deiner Google-Desktop-App ein.")
-                    .h(28.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .px(space::S2)
-                    .fill(p.panel)
-                    .border(1.0, p.border)
-                    .radius(6.0)
-                    .on_edit(|s: &mut State| &mut s.edit.google_client_id)
-                    .on_submit(|s: &mut State, _| {
-                        let value = s.edit.google_client_id.text.clone();
-                        s.dispatch(Action::AddGoogleClient(value));
-                    }),
-            )
-            .child(controls::button(
-                p,
-                "save-client-id",
-                "Client hinzufügen",
-                |s: &mut State| {
-                    let value = s.edit.google_client_id.text.clone();
-                    s.dispatch(Action::AddGoogleClient(value));
-                },
-                ButtonKind::Neutral,
-            )),
-    )
 }
 
 /// The calendar's colour as a small dot, muted when the provider reports none.
@@ -1375,6 +1330,13 @@ mod tests {
         crate::testkit::press(rt, key);
     }
 
+    /// What the heading's “Hinzufügen” does; the heading itself is outside this pane.
+    fn toggle(rt: &mut Runtime<State>) {
+        rt.update(toggle_add);
+        rt.frame(0.0);
+        rt.frame(0.5);
+    }
+
     /// A press after a wheel scroll: let the momentum settle before the click, so a target that
     /// the scroll has just brought into view is not carried out again mid-fling.
     fn press_settled(rt: &mut Runtime<State>, key: &str) {
@@ -1413,15 +1375,12 @@ mod tests {
             rect(&rt, &a_group)[1] < rect(&rt, &b_group)[1],
             "the groups keep the saved client order"
         );
-        assert_eq!(
-            text_of(&rt, &format!("{a_group}-name")).as_deref(),
-            Some(a.label.as_str()),
-            "the client label is its own text element"
-        );
-        assert_eq!(
-            text_of(&rt, &format!("{b_group}-name")).as_deref(),
-            Some(b.label.as_str())
-        );
+        for group in [&a_group, &b_group] {
+            assert!(
+                rt.find(&format!("{group}-name")).is_none(),
+                "a client with accounts needs no name of its own"
+            );
+        }
 
         assert_eq!(
             descendants(&rt, &a_group, "account-group-"),
@@ -1460,8 +1419,8 @@ mod tests {
             "a client without accounts is still a group"
         );
         assert!(
-            rt.find(&format!("{a_group}-empty")).is_some(),
-            "the empty group says that it has no account yet"
+            rt.find(&format!("{a_group}-name")).is_some(),
+            "a client without accounts is named, or nothing would be"
         );
         for control in ["add", "renew", "remove"] {
             assert!(
@@ -1494,19 +1453,24 @@ mod tests {
         let mut rt = pane(state);
         rt.frame(0.0);
 
-        for group in [&a_group, &b_group] {
+        toggle(&mut rt);
+        for (group, account) in [(&a_group, "studio"), (&b_group, "personal")] {
             let add = format!("{group}-add");
-            assert_eq!(
-                label_of(&rt, &add).as_deref(),
-                Some("Konto hinzufügen"),
-                "the add control is announced as adding one account"
-            );
+            assert_eq!(label_of(&rt, &add).as_deref(), Some("Konto verbinden"));
             assert!(available(&rt, &add));
-            assert_eq!(
-                label_of(&rt, &format!("{group}-renew")).as_deref(),
-                Some("JSON erneuern")
+            let owner = format!(
+                "Konto mit Zugang von {account_email}",
+                account_email = rt.state.account(account).unwrap().email
             );
-            assert!(available(&rt, &format!("{group}-renew")));
+            assert!(texts(&rt).contains(&owner), "{owner}");
+            let renew = format!("{group}-renew");
+            assert!(
+                !available(&rt, &renew),
+                "renewal waits in the account options"
+            );
+            press_settled(&mut rt, &format!("account-{account}-options"));
+            assert_eq!(label_of(&rt, &renew).as_deref(), Some("JSON erneuern"));
+            assert!(available(&rt, &renew));
             assert!(
                 !available(&rt, &format!("{group}-cancel")),
                 "no attempt, no cancel"
@@ -1516,15 +1480,6 @@ mod tests {
                 "a client with accounts is never removed in one step"
             );
         }
-        let visible = texts(&rt);
-        assert_eq!(
-            visible
-                .iter()
-                .filter(|text| text.as_str() == "+ Konto")
-                .count(),
-            2,
-            "each client shows one visible add label: {visible:?}"
-        );
     }
 
     /// Adding an account reaches the client whose control was pressed, never the first row.
@@ -1537,6 +1492,7 @@ mod tests {
         let a_add = control_key(&state, CLIENT_A, "add");
         let mut rt = pane(state);
         rt.frame(0.0);
+        toggle(&mut rt);
 
         press(&mut rt, &b_add);
         assert_eq!(
@@ -1548,6 +1504,11 @@ mod tests {
             "the second client's control names the second client"
         );
 
+        assert!(
+            rt.find(&a_add).is_none(),
+            "a started sign-in closes the panel"
+        );
+        toggle(&mut rt);
         press(&mut rt, &a_add);
         assert_eq!(
             rt.state.last_action(),
@@ -1641,7 +1602,9 @@ mod tests {
         let a_add = control_key(&state, CLIENT_A, "add");
         let mut rt = pane(state);
         rt.frame(0.0);
+        toggle(&mut rt);
         press(&mut rt, &a_add);
+        toggle(&mut rt);
 
         let client = client_of(&rt.state, CLIENT_A);
         assert!(
@@ -1699,6 +1662,7 @@ mod tests {
         let add = control_key(&state, CLIENT_A, "add");
         let mut rt = pane(state);
         rt.frame(0.0);
+        toggle(&mut rt);
         press(&mut rt, &add);
 
         let attempt = client_of(&rt.state, CLIENT_A)
@@ -1779,6 +1743,7 @@ mod tests {
         let b_add = control_key(&state, CLIENT_B, "add");
         let mut rt = pane(state);
         rt.frame(0.0);
+        toggle(&mut rt);
         press(&mut rt, &b_add);
         assert!(client_of(&rt.state, CLIENT_B).connecting);
 
@@ -1886,17 +1851,13 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("google-client-field").is_none());
         assert!(rt.find("save-client-id").is_none());
-        assert_eq!(
-            label_of(&rt, "developer-toggle").as_deref(),
-            Some("Client-ID eingeben")
-        );
-        press(&mut rt, "developer-toggle");
+        toggle(&mut rt);
         rt.update(|s, _| s.edit.google_client_id = rune::TextEdit::new("draft"));
         rt.frame(0.);
-        press(&mut rt, "developer-toggle");
+        toggle(&mut rt);
         rt.frame(0.5);
         assert!(rt.find("google-client-field").is_none());
-        press(&mut rt, "developer-toggle");
+        toggle(&mut rt);
         assert_eq!(
             text_of(&rt, "google-client-field").as_deref(),
             Some("draft")
@@ -1913,7 +1874,7 @@ mod tests {
         let before = state.google_clients().len();
         let mut rt = pane(state);
         rt.frame(0.0);
-        press_settled(&mut rt, "developer-toggle");
+        toggle(&mut rt);
         assert_eq!(
             text_of(&rt, "google-client-field").unwrap_or_default(),
             "",
@@ -1968,7 +1929,7 @@ mod tests {
         state.refresh();
         let mut rt = pane(state);
         rt.frame(0.0);
-        press_settled(&mut rt, "developer-toggle");
+        toggle(&mut rt);
 
         assert_eq!(
             text_of(&rt, "google-client-field").unwrap_or_default(),
@@ -1992,7 +1953,7 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("developer-hint").is_none());
-        press_settled(&mut rt, "developer-toggle");
+        toggle(&mut rt);
         assert_eq!(
             label_of(&rt, "save-client-id").as_deref(),
             Some("Client hinzufügen")
@@ -2521,43 +2482,58 @@ mod tests {
             None,
         );
         let expected = crate::diagnostics::account_lines(&state, "studio");
-        assert_eq!(expected.len(), 3);
+        assert_eq!(expected.len(), 2);
         let mut rt = pane(state);
         rt.frame(0.);
-        for (i, line) in expected.iter().enumerate() {
-            let key = format!("account-studio-diagnosis-{i}");
-            assert_eq!(text_of(&rt, &key).as_ref(), Some(line));
-            let [x, _, w, _] = rect(&rt, &key);
-            assert!(x >= 0. && x + w <= PANE.0 + 0.5);
-        }
+        let key = "account-studio-diagnosis-0";
+        assert_eq!(text_of(&rt, key).as_ref(), Some(&expected[0]));
+        let [x, _, w, _] = rect(&rt, key);
+        assert!(x >= 0. && x + w <= PANE.0 + 0.5);
         assert!(
-            text_of(&rt, "account-personal-diagnosis-0")
-                .unwrap()
-                .contains("Zuletzt erfolgreich")
+            rt.find("account-personal-diagnosis-0").is_none(),
+            "a healthy account has nothing to report"
         );
-        assert!(rt.find("account-personal-diagnosis-1").is_none());
+        press(&mut rt, "account-studio-options");
+        assert_eq!(
+            text_of(&rt, "account-studio-refreshed").as_ref(),
+            Some(&expected[1])
+        );
+        assert!(
+            rt.find("reconnect-account-studio").is_none(),
+            "the card offers the fix once, beside the problem"
+        );
+        assert!(rt.find("account-personal-fix").is_none());
+        // The fix sits on the problem's own line and starts exactly that account's sign-in.
+        let ([_, y, _, h], [_, fy, _, fh]) = (
+            rect(&rt, "account-studio-diagnosis-0"),
+            rect(&rt, "account-studio-fix"),
+        );
+        assert!((y + h / 2. - fy - fh / 2.).abs() <= 1.);
+        press(&mut rt, "account-studio-fix");
+        assert!(matches!(
+            rt.state.last_action(),
+            Some(Action::ReconnectClientAccount { account, .. }) if account == "studio"
+        ));
+        rt.update(|s, _| {
+            s.effects.clear();
+        });
         rt.update(|s, _| {
             s.diagnostics.record("studio", Some(now), None, 0, None);
         });
         rt.frame(0.);
         rt.frame(0.5);
-        assert!(text_of(&rt, "account-studio-diagnosis-1").is_none());
-        assert!(text_of(&rt, "account-studio-diagnosis-2").is_none());
+        assert!(text_of(&rt, "account-studio-diagnosis-0").is_none());
+        assert!(rt.find("reconnect-account-studio").is_some());
+        assert!(rt.find("account-studio-fix").is_none());
         assert!(rt.state.effects.is_empty());
     }
 
     #[test]
-    fn first_run_explains_per_client_keychain_and_once_only_json_renewal() {
+    fn first_run_names_the_json_file_and_the_keychain() {
         let mut rt = pane(State::default());
         rt.frame(0.);
         let joined = texts(&rt).join("\n");
-        for phrase in [
-            "Desktop-App",
-            "Schlüsselbund",
-            "pro Client",
-            "einmal",
-            "JSON erneuern",
-        ] {
+        for phrase in ["Desktop-App", "JSON-Datei", "Schlüsselbund"] {
             assert!(joined.contains(phrase), "missing {phrase:?} in {joined:?}");
         }
         for element in rt.elements() {
@@ -2586,7 +2562,7 @@ mod tests {
             "no client group is invented"
         );
         assert!(rt.find("google-client-field").is_none());
-        press(&mut rt, "developer-toggle");
+        toggle(&mut rt);
         assert!(
             rt.find("google-client-field").is_some() && rt.find("save-client-id").is_some(),
             "the manual entry is reachable on the first run"
@@ -2668,9 +2644,9 @@ mod tests {
     }
 
     /// A fresh account before its address is known still identifies itself: the account's safe
-    /// display identity (never the opaque provider key) and the standalone status.
+    /// display identity, never the opaque provider key.
     #[test]
-    fn an_account_without_an_email_shows_the_safe_identity_and_its_status() {
+    fn an_account_without_an_email_shows_the_safe_identity() {
         let mut state = two_clients();
         state.accounts[0].email = String::new();
         let identity = state.accounts[0].display_identity();
@@ -2701,11 +2677,6 @@ mod tests {
         assert!(
             !identity.contains(&raw_id),
             "the opaque provider key stays out of the rendered identity: {identity:?}"
-        );
-        assert_eq!(
-            text_of(&rt, "account-studio-status").as_deref(),
-            Some("Aktiv"),
-            "the status stands beside the fallback identity"
         );
         assert_eq!(
             label_of(&rt, "account-studio-options").as_deref(),
@@ -2743,10 +2714,6 @@ mod tests {
             text_of(&rt, "account-acct-9c1d2e3f4a5b-email").as_deref(),
             Some(identity.as_str()),
             "the safe identity replaces the missing address"
-        );
-        assert_eq!(
-            text_of(&rt, "account-acct-9c1d2e3f4a5b-status").as_deref(),
-            Some("Aktiv")
         );
         let label = label_of(&rt, &switch).expect("the calendar switch is announced");
         assert!(label.starts_with("Team · Arbeit · "), "{label:?}");

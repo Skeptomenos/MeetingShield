@@ -144,16 +144,33 @@ for surface in "${SURFACES[@]}"; do
   render "$WORK/$surface" "${args[@]}"
   checks=("$surface" "$tree" "$expected")
   if [[ "$surface" == settings-multiclient ]]; then
-    base="$WORK/$surface-scrolled"
-    echo '[{"t":0.05,"type":"wheel","x":450,"y":300,"dy":-320}]' > "$base.json"
-    render "$base" "${args[@]}" --script "$base.json"
-    checks+=("$base.tree.json")
+    tap='{"t":0.05,"type":"tap","key":"add-toggle"}'
+    for step in adding scrolled; do
+      base="$WORK/$surface-$step"
+      events="[$tap]"
+      if [[ "$step" == scrolled ]]; then
+        events="[$tap,{\"t\":0.5,\"type\":\"wheel\",\"x\":450,\"y\":300,\"dy\":-600}]"
+      fi
+      echo "$events" > "$base.json"
+      render "$base" "${args[@]}" --script "$base.json"
+      checks+=("$base.tree.json")
+    done
   fi
   python3 script/check_rune_surface.py "${checks[@]}" ||
     fail "$surface failed the visible content and action checks"
+  if [[ "$surface" == agenda-stale ]]; then
+    base="$WORK/agenda-stale-expanded"
+    echo '[{"t":0.05,"type":"tap","key":"status-warning"}]' > "$base.json"
+    render "$base" "${args[@]}" --script "$base.json"
+    python3 script/check_rune_surface.py agenda-stale-expanded "$base.tree.json" "$expected" ||
+      fail "expanded agenda warning hides the next meeting or its actions"
+    # The stale scene covers refresh and settings. Combine account and notification
+    # failures in the synthetic runtime to exercise the two issue-specific shortcuts.
+    cargo test --locked --offline --test surfaces expanded_agenda_warning_keeps_both_remedies_and_join_in_view -- --exact
+  fi
   if [[ "$surface" == settings ]]; then
     base="$WORK/settings-manual"
-    echo '[{"t":0.05,"type":"tap","key":"developer-toggle"}]' > "$base.json"
+    echo '[{"t":0.05,"type":"tap","key":"add-toggle"}]' > "$base.json"
     render "$base" "${args[@]}" --script "$base.json"
     python3 script/check_rune_surface.py settings-manual "$base.tree.json" "$expected" ||
       fail "Settings manual entry is not reachable"

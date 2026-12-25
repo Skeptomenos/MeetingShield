@@ -921,7 +921,7 @@ fn a_repeated_poll_does_nothing() {
 }
 
 #[test]
-fn a_join_opens_the_link_through_the_injected_browser_and_shows_a_strip() {
+fn a_clean_join_opens_the_link_through_the_injected_browser_without_a_strip() {
     let mut harness = seeded("join");
     let mut state = harness.session.initial();
     let now = state.now + Duration::seconds(1);
@@ -941,12 +941,13 @@ fn a_join_opens_the_link_through_the_injected_browser_and_shows_a_strip() {
         "a system-default launch starts no process of ours: {:?}",
         harness.runner.events()
     );
-    assert_eq!(state.fallbacks.len(), 1, "one join, one strip");
-    let strip = &state.fallbacks[0].state;
-    assert_eq!(strip.event_id.as_deref(), Some(STANDUP));
-    assert_eq!(strip.opened_in, "System Default");
-    assert!(strip.error.is_none(), "strip: {strip:?}");
-    assert_eq!(state.surface, Surface::Fallback);
+    assert!(
+        state.fallbacks.is_empty(),
+        "the meeting window confirms a clean launch: {:?}",
+        state.fallbacks
+    );
+    assert!(!state.due().iter().any(|event| event.id == STANDUP));
+    assert_eq!(state.surface, Surface::Alert, "a sibling is still due");
 }
 
 #[test]
@@ -957,7 +958,12 @@ fn closing_a_strip_keeps_the_alert_of_a_later_meeting() {
 
     state.dispatch(Action::Join);
     harness.session.poll(&mut state, now);
-    assert_eq!(state.fallbacks.len(), 1);
+    state.show_fallback(crate::state::FallbackState {
+        event_id: Some(STANDUP.into()),
+        opened_in: "Google Chrome".into(),
+        warning: Some("synthetic".into()),
+        error: None,
+    });
 
     // Eleven seconds later the strip has closed itself; the meetings it did not handle still
     // need attention.
@@ -1986,14 +1992,7 @@ fn a_successful_join_acknowledges_only_the_joined_occurrence() {
         due.contains(&DESIGN_REVIEW),
         "the sibling keeps its alert: {due:?}"
     );
-    assert!(
-        state
-            .fallbacks
-            .iter()
-            .any(|strip| strip.state.error.is_none()),
-        "the successful launch is reported: {:?}",
-        state.fallbacks
-    );
+    assert!(state.fallbacks.is_empty(), "{:?}", state.fallbacks);
 }
 
 #[test]
@@ -2084,8 +2083,12 @@ fn a_successful_reopen_acknowledges_its_occurrence() {
     state.show_fallback(FallbackState {
         event_id: Some(STANDUP.to_string()),
         opened_in: "Google Chrome".to_string(),
-        warning: None,
+        warning: Some("synthetic".into()),
         error: None,
+    });
+    state.show_fallback(FallbackState {
+        event_id: Some(DESIGN_REVIEW.to_string()),
+        ..FallbackState::default()
     });
 
     state.dispatch(Action::FallbackOpenAgainAt(0));
@@ -2100,7 +2103,12 @@ fn a_successful_reopen_acknowledges_its_occurrence() {
         due.contains(&DESIGN_REVIEW),
         "the sibling keeps its alert: {due:?}"
     );
-    assert_eq!(state.fallbacks.len(), 1, "the strip is updated, not added");
+    let left: Vec<_> = state
+        .fallbacks
+        .iter()
+        .map(|strip| strip.state.event_id.as_deref())
+        .collect();
+    assert_eq!(left, [Some(DESIGN_REVIEW)], "only its own strip goes away");
 }
 
 #[test]
@@ -2169,16 +2177,7 @@ fn missing_profile_waits_for_explicit_system_browser_consent() {
     assert_eq!(harness.browser.count("open "), 1);
     assert!(state.browser_failure().is_none());
     assert_eq!(state.settings.browser.browser, BrowserKind::Chrome);
-    let strip = state
-        .fallbacks
-        .last()
-        .map(|alert| alert.state.clone())
-        .expect("a successful join is reported");
-    assert!(
-        strip.error.is_none(),
-        "a profile fallback is a warning, not a failure: {strip:?}"
-    );
-    assert!(strip.warning.is_none());
+    assert!(state.fallbacks.is_empty(), "the person chose this browser");
     assert!(
         !state.due().iter().any(|event| event.id == STANDUP),
         "the meeting did open, so the reminder is acknowledged"

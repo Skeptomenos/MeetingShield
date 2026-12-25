@@ -374,9 +374,13 @@ pub fn apply_launch_results(state: &mut State, report: &OutcomeReport) -> Launch
             if state.accept_launch(intent) {
                 outcomes.accepted.push(event_id.clone());
             }
-            // A join or a retry reports where the meeting opened, replacing its own strip; an
-            // agenda open only speaks when it has something the person should know.
+            // The meeting window itself confirms a clean launch, so a strip appears only when
+            // there is something the person should know. A clean retry puts its own strip away.
             let show = match intent {
+                LaunchIntent::Join(_) | LaunchIntent::Reopen(_) if !strip.is_warning() => {
+                    state.clear_fallback(event_id);
+                    false
+                }
                 LaunchIntent::Join(_) | LaunchIntent::Reopen(_) => {
                     !update_strip(state, event_id, strip)
                 }

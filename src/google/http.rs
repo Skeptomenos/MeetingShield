@@ -61,28 +61,28 @@
 //!
 //! | Answer | `exchange` | `refresh` |
 //! | --- | --- | --- |
-//! | `invalid_grant` | `super::Error::Callback` (the code cannot be exchanged) | `super::Error::Reconnect` (a new sign-in) |
-//! | `invalid_client`, `unauthorized_client` | `super::Error::Configuration` | `super::Error::Configuration` |
-//! | `access_denied` | `super::Error::Denied` | `super::Error::Denied` |
-//! | 408, 425, 429, 5xx | `super::Error::Network` (retry-safe) | `super::Error::Network` |
-//! | anything else | `super::Error::InvalidResponse` | `super::Error::InvalidResponse` |
+//! | `invalid_grant` | `super::Error::Callback` | `Failure::Reconnect` |
+//! | `invalid_client`, `unauthorized_client` | `super::Error::Configuration` | `Failure::Configuration` |
+//! | `access_denied` | `super::Error::Denied` | `Failure::Reconnect` |
+//! | 408, 425, 429, 5xx | `super::Error::Network` | `Failure::Network` |
+//! | other rejected or malformed replies | `super::Error::InvalidResponse` | `Failure::OAuth` with status |
 //!
 //! A read answers [`super::ReadError::Unauthorized`] on 401, so the caller can
 //! refresh once, and otherwise carries the peer's answer as [`Failure::Http`]:
 //! the status exactly as received, plus whether Google called it a rate limit
 //! (429, or a 403 with a quota reason). A transport that never answered is
 //! [`Failure::Timeout`], [`Failure::Network`] or [`Failure::Offline`], and a body
-//! over the bound or outside UTF-8 is [`Failure::InvalidResponse`]. It never
+//! over the bound or outside UTF-8 on success is [`Failure::CalendarPayload`]. It never
 //! retries by itself.
 //!
 //! # What a granted scope must look like
 //!
 //! A token answer carries `scope` only when it has something to say about the
 //! grant. An omitted field is Google's "unchanged from the request", and that is
-//! the one case a caller may read as the scopes it asked for. A field that is
+//! the one case a refresh inherits the previously verified scope. A field that is
 //! present is the grant itself: `null`, an empty string, or a list with a blank
 //! or unprintable entry names no scope, so the answer is
-//! [`super::Error::InvalidResponse`]. Substituting the requested scopes there
+//! rejected. Substituting the requested scopes there
 //! would report a least-privilege grant the server never gave.
 //!
 //! # Testing seam
@@ -100,7 +100,7 @@ use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use reqwest::tls::Version as TlsVersion;
 use serde::Deserialize;
-use shield_engine::sync::Failure;
+use shield_engine::sync::{Failure, OAuthFailure};
 use url::Url;
 
 /// The token endpoint, exactly Swift's `AppIdentity.googleOAuthTokenURL`.
@@ -193,7 +193,7 @@ enum Transport {
     /// Any other send or read failure.
     Failed,
     /// The body passed the bound and was abandoned.
-    TooLarge,
+    TooLarge(u16),
 }
 
 /// The single side effect: one request, one reply.
@@ -281,23 +281,59 @@ impl super::Api for Http {
         fields.push(("grant_type".to_string(), "authorization_code".to_string()));
         // Least privilege: no `scope`, `access_type` or `prompt`. Google grants
         // exactly what the consent screen approved.
-        self.token(fields, Kind::Exchange)
+        let reply = self
+            .wire
+            .send(&token_call(fields)?)
+            .map_err(token_transport)?;
+        if !(200..=299).contains(&reply.status) {
+            return Err(token_failure(
+                Kind::Exchange,
+                reply.status,
+                google_error(&reply.body).as_deref(),
+            ));
+        }
+        parse_issued(&reply.body).map_err(|_| super::Error::InvalidResponse)
     }
 
-    fn refresh(
-        &self,
-        config: &super::Config,
-        refresh: &str,
-    ) -> Result<super::Issued, super::Error> {
+    fn refresh(&self, config: &super::Config, refresh: &str) -> Result<super::Issued, Failure> {
         // A stored refresh token that cannot be used is not a transient
         // failure: that account needs a new sign-in.
         if !is_field(refresh, MAX_TOKEN) {
-            return Err(super::Error::Reconnect);
+            return Err(Failure::Reconnect);
         }
-        let mut fields = client_fields(config)?;
+        let mut fields = client_fields(config).map_err(super::access_failure)?;
         fields.push(("refresh_token".to_string(), refresh.to_string()));
         fields.push(("grant_type".to_string(), "refresh_token".to_string()));
-        self.token(fields, Kind::Refresh)
+        let call = token_call(fields).map_err(super::access_failure)?;
+        let reply = self.wire.send(&call).map_err(|error| match error {
+            Transport::TooLarge(status) => Failure::OAuth {
+                status: Some(status),
+                reason: OAuthFailure::TooLarge,
+            },
+            other => super::access_failure(token_transport(other)),
+        })?;
+        let status = reply.status;
+        let oauth = |reason| Failure::OAuth {
+            status: Some(status),
+            reason,
+        };
+        if !(200..=299).contains(&status) {
+            let code = google_error(&reply.body);
+            if status == 400 && code.as_deref() == Some("invalid_request") {
+                return Err(oauth(if config.has_secret() {
+                    OAuthFailure::InvalidRequest
+                } else {
+                    OAuthFailure::InvalidRequestWithoutSecret
+                }));
+            }
+            return Err(
+                match token_failure(Kind::Refresh, status, code.as_deref()) {
+                    super::Error::InvalidResponse => oauth(OAuthFailure::Rejected),
+                    error => super::access_failure(error),
+                },
+            );
+        }
+        parse_issued(&reply.body).map_err(oauth)
     }
 
     fn get(&self, access: &str, url: &Url) -> Result<String, super::ReadError> {
@@ -310,37 +346,33 @@ impl super::Api for Http {
             bearer: Some(access.to_string()),
             fields: Vec::new(),
         };
-        let reply = self.wire.send(&call).map_err(read_transport)?;
+        let events = url.path() != CALENDAR_LIST_PATH;
+        let reply = self
+            .wire
+            .send(&call)
+            .map_err(|error| read_transport(error, events))?;
         if (200..=299).contains(&reply.status) {
-            return String::from_utf8(reply.body)
-                .map_err(|_| super::ReadError::Failed(Failure::InvalidResponse));
+            return String::from_utf8(reply.body).map_err(|_| {
+                super::ReadError::Failed(Failure::CalendarPayload {
+                    status: Some(reply.status),
+                    events,
+                })
+            });
         }
         Err(read_failure(reply.status, &reply.body))
     }
 }
 
-impl Http {
-    /// One token request: bounded form, one POST, one classified answer.
-    fn token(
-        &self,
-        fields: Vec<(String, String)>,
-        kind: Kind,
-    ) -> Result<super::Issued, super::Error> {
-        if form_encode(&fields).len() > MAX_FORM {
-            return Err(super::Error::Configuration);
-        }
-        let call = Call {
-            method: Method::Post,
-            url: Url::parse(TOKEN_URL).map_err(|_| super::Error::Configuration)?,
-            bearer: None,
-            fields,
-        };
-        let reply = self.wire.send(&call).map_err(token_transport)?;
-        if !(200..=299).contains(&reply.status) {
-            return Err(token_failure(kind, reply.status, &reply.body));
-        }
-        parse_issued(&reply.body)
+fn token_call(fields: Vec<(String, String)>) -> Result<Call, super::Error> {
+    if form_encode(&fields).len() > MAX_FORM {
+        return Err(super::Error::Configuration);
     }
+    Ok(Call {
+        method: Method::Post,
+        url: Url::parse(TOKEN_URL).map_err(|_| super::Error::Configuration)?,
+        bearer: None,
+        fields,
+    })
 }
 
 /// Which token grant produced an answer. The same `error` code means different
@@ -437,11 +469,12 @@ fn classify(error: reqwest::Error) -> Transport {
 
 /// Reads at most `limit` bytes, whatever the peer advertised.
 fn read_bounded(response: reqwest::blocking::Response, limit: usize) -> Result<Vec<u8>, Transport> {
+    let status = response.status().as_u16();
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(Transport::TooLarge);
+        return Err(Transport::TooLarge(status));
     }
     let mut bounded = response.take(limit as u64 + 1);
     let mut body = Vec::new();
@@ -453,7 +486,7 @@ fn read_bounded(response: reqwest::blocking::Response, limit: usize) -> Result<V
         }
     })?;
     if body.len() > limit {
-        return Err(Transport::TooLarge);
+        return Err(Transport::TooLarge(status));
     }
     Ok(body)
 }
@@ -462,16 +495,22 @@ fn token_transport(transport: Transport) -> super::Error {
     match transport {
         Transport::Timeout => super::Error::Timeout,
         Transport::Offline | Transport::Failed => super::Error::Network,
-        Transport::TooLarge => super::Error::InvalidResponse,
+        Transport::TooLarge(_) => super::Error::InvalidResponse,
     }
 }
 
-fn read_transport(transport: Transport) -> super::ReadError {
+fn read_transport(transport: Transport, events: bool) -> super::ReadError {
     let failure = match transport {
+        Transport::TooLarge(status) if !(200..=299).contains(&status) => {
+            return read_failure(status, &[]);
+        }
         Transport::Timeout => Failure::Timeout,
         Transport::Offline => Failure::Offline,
         Transport::Failed => Failure::Network,
-        Transport::TooLarge => Failure::InvalidResponse,
+        Transport::TooLarge(status) => Failure::CalendarPayload {
+            status: Some(status),
+            events,
+        },
     };
     super::ReadError::Failed(failure)
 }
@@ -509,31 +548,30 @@ struct ErrorBody {
     error: Option<String>,
 }
 
-/// The decoded token answer, or [`super::Error::InvalidResponse`].
+/// The decoded token answer, or a closed failure category.
 ///
 /// An answer is only usable when it names a bearer token, carries a plausible
 /// lifetime and keeps every value inside its bound. A `scope` that is present
 /// must also be a real list: only an omitted field may be read as "unchanged".
-fn parse_issued(body: &[u8]) -> Result<super::Issued, super::Error> {
-    let payload: Payload =
-        serde_json::from_slice(body).map_err(|_| super::Error::InvalidResponse)?;
-    let token_type = payload.token_type.ok_or(super::Error::InvalidResponse)?;
+fn parse_issued(body: &[u8]) -> Result<super::Issued, OAuthFailure> {
+    let payload: Payload = serde_json::from_slice(body).map_err(|_| OAuthFailure::Malformed)?;
+    let token_type = payload.token_type.ok_or(OAuthFailure::MissingField)?;
     if !token_type.eq_ignore_ascii_case("bearer") {
-        return Err(super::Error::InvalidResponse);
+        return Err(OAuthFailure::Malformed);
     }
-    let access = payload.access_token.ok_or(super::Error::InvalidResponse)?;
+    let access = payload.access_token.ok_or(OAuthFailure::MissingField)?;
     if !is_field(&access, MAX_TOKEN) {
-        return Err(super::Error::InvalidResponse);
+        return Err(OAuthFailure::Malformed);
     }
-    let expires_in = payload.expires_in.ok_or(super::Error::InvalidResponse)?;
+    let expires_in = payload.expires_in.ok_or(OAuthFailure::MissingField)?;
     if !(0..=MAX_EXPIRES_IN).contains(&expires_in) {
-        return Err(super::Error::InvalidResponse);
+        return Err(OAuthFailure::Malformed);
     }
     let refresh = match payload.refresh_token {
         None => None,
         Some(token) if token.is_empty() => None,
         Some(token) if is_field(&token, MAX_TOKEN) => Some(token),
-        Some(_) => return Err(super::Error::InvalidResponse),
+        Some(_) => return Err(OAuthFailure::Malformed),
     };
     let scope = match payload.scope {
         // Google omits `scope` when the grant is unchanged from the
@@ -544,7 +582,9 @@ fn parse_issued(body: &[u8]) -> Result<super::Issued, super::Error> {
         // A present field, whether `null` or blank, describes the grant the
         // server actually returned. It names no scope, so it is not an omission
         // to fill in, and the answer cannot be used.
-        Some(_) => return Err(super::Error::InvalidResponse),
+        Some(None) => return Err(OAuthFailure::MissingScope),
+        Some(Some(scope)) if scope.trim().is_empty() => return Err(OAuthFailure::MissingScope),
+        Some(_) => return Err(OAuthFailure::Malformed),
     };
     Ok(super::Issued {
         access,
@@ -561,8 +601,8 @@ fn google_error(body: &[u8]) -> Option<String> {
 }
 
 /// Classifies a non-2xx token answer.
-fn token_failure(kind: Kind, status: u16, body: &[u8]) -> super::Error {
-    match google_error(body).as_deref() {
+fn token_failure(kind: Kind, status: u16, code: Option<&str>) -> super::Error {
+    match code {
         Some("invalid_grant") => {
             return match kind {
                 Kind::Exchange => super::Error::Callback,
@@ -802,7 +842,7 @@ impl Http {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -866,6 +906,17 @@ mod tests {
         let fake = Fake::new(replies);
         let wire: Arc<dyn Wire> = fake.clone();
         (Http::with_wire(wire), fake)
+    }
+
+    pub(in crate::google) fn rejected_refresh() -> Http {
+        let refusal = r#"{"error":"invalid_request","error_description":"synthetic-private"}"#;
+        http(vec![
+            reply(400, refusal),
+            reply(400, refusal),
+            reply(200, r#"{"access_token":"synthetic-renewed","expires_in":3599,"token_type":"Bearer"}"#),
+            reply(200, r#"{"items":[{"id":"primary","summary":"Primary","primary":true,"selected":true,"accessRole":"owner"}]}"#),
+            reply(200, r#"{"items":[]}"#),
+        ]).0
     }
 
     fn config() -> Config {
@@ -1131,7 +1182,10 @@ mod tests {
             let (http, _) = http(vec![reply(200, &body)]);
             assert_eq!(
                 http.refresh(&config(), REFRESH).err(),
-                Some(Error::InvalidResponse),
+                Some(Failure::OAuth {
+                    status: Some(200),
+                    reason: OAuthFailure::MissingScope
+                }),
                 "{body}"
             );
         }
@@ -1260,7 +1314,7 @@ mod tests {
 
     #[test]
     fn exchange_rejects_an_oversized_body() {
-        let (http, fake) = http(vec![Err(Transport::TooLarge)]);
+        let (http, fake) = http(vec![Err(Transport::TooLarge(200))]);
         assert_eq!(
             http.exchange(&config(), grant()).err(),
             Some(Error::InvalidResponse)
@@ -1353,6 +1407,85 @@ mod tests {
     // ---- refresh --------------------------------------------------------
 
     #[test]
+    fn id_only_refresh_is_supported_and_only_a_rejection_is_diagnostic() {
+        let (http, fake) = http(vec![
+            reply(200, token_body()),
+            reply(
+                400,
+                r#"{"error":"invalid_request","error_description":"client_secret is missing."}"#,
+            ),
+        ]);
+        let mut client = config();
+        client.client_secret = None;
+        assert!(http.refresh(&client, REFRESH).is_ok());
+        assert_eq!(
+            http.refresh(&client, REFRESH).err(),
+            Some(Failure::OAuth {
+                status: Some(400),
+                reason: OAuthFailure::InvalidRequestWithoutSecret
+            })
+        );
+        assert_eq!(fake.count(), 2);
+    }
+
+    #[test]
+    fn other_id_only_failures_do_not_blame_the_absent_secret() {
+        let mut client = config();
+        client.client_secret = None;
+        for (status, body, expected) in [
+            (400, r#"{"error":"invalid_grant"}"#, Failure::Reconnect),
+            (401, r#"{"error":"invalid_client"}"#, Failure::Configuration),
+            (
+                400,
+                r#"{"error":"other","error_description":"invalid_request"}"#,
+                Failure::OAuth {
+                    status: Some(400),
+                    reason: OAuthFailure::Rejected,
+                },
+            ),
+            (503, r#"{"error":"invalid_request"}"#, Failure::Network),
+        ] {
+            let (http, _) = http(vec![reply(status, body)]);
+            assert_eq!(http.refresh(&client, REFRESH).err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn refresh_retains_status_and_only_closed_failure_categories() {
+        use OAuthFailure::*;
+        for (status, body, reason) in [
+            (
+                400,
+                r#"{"error":"invalid_request","error_description":"synthetic-private"}"#,
+                InvalidRequest,
+            ),
+            (403, r#"{"error":"synthetic-private"}"#, Rejected),
+            (200, "not-json", Malformed),
+            (
+                201,
+                r#"{"access_token":"synthetic-private","token_type":"Bearer"}"#,
+                MissingField,
+            ),
+            (
+                200,
+                r#"{"access_token":"a","token_type":"Bearer","expires_in":3599,"scope":null}"#,
+                MissingScope,
+            ),
+        ] {
+            let (http, _) = http(vec![reply(status, body)]);
+            let error = http.refresh(&config(), REFRESH).err();
+            assert_eq!(
+                error,
+                Some(Failure::OAuth {
+                    status: Some(status),
+                    reason
+                })
+            );
+            assert!(!format!("{error:?}").contains("synthetic-private"));
+        }
+    }
+
+    #[test]
     fn refresh_posts_the_refresh_grant() {
         let (http, fake) = http(vec![reply(
             200,
@@ -1404,7 +1537,7 @@ mod tests {
             let (http, fake) = http(vec![]);
             assert_eq!(
                 http.refresh(&config(), &token).err(),
-                Some(Error::Reconnect),
+                Some(Failure::Reconnect),
                 "{token:?}"
             );
             assert_eq!(fake.count(), 0, "{token:?} must not reach the wire");
@@ -1420,7 +1553,7 @@ mod tests {
         };
         assert_eq!(
             http.refresh(&config, REFRESH).err(),
-            Some(Error::Configuration)
+            Some(Failure::Configuration)
         );
         assert_eq!(fake.count(), 0);
     }
@@ -1430,7 +1563,7 @@ mod tests {
         let (http, _) = http(vec![token_error(r#"{"error":"invalid_grant"}"#)]);
         assert_eq!(
             http.refresh(&config(), REFRESH).err(),
-            Some(Error::Reconnect)
+            Some(Failure::Reconnect)
         );
     }
 
@@ -1439,7 +1572,7 @@ mod tests {
         let (http, _) = http(vec![reply(401, r#"{"error":"invalid_client"}"#)]);
         assert_eq!(
             http.refresh(&config(), REFRESH).err(),
-            Some(Error::Configuration)
+            Some(Failure::Configuration)
         );
     }
 
@@ -1449,7 +1582,7 @@ mod tests {
             let (http, _) = http(vec![reply(status, "{}")]);
             assert_eq!(
                 http.refresh(&config(), REFRESH).err(),
-                Some(Error::Network),
+                Some(Failure::Network),
                 "{status}"
             );
         }
@@ -1650,7 +1783,13 @@ mod tests {
             (Transport::Timeout, Failure::Timeout),
             (Transport::Failed, Failure::Network),
             (Transport::Offline, Failure::Offline),
-            (Transport::TooLarge, Failure::InvalidResponse),
+            (
+                Transport::TooLarge(200),
+                Failure::CalendarPayload {
+                    status: Some(200),
+                    events: false,
+                },
+            ),
         ];
         for (transport, expected) in cases {
             let (http, _) = http(vec![Err(transport)]);
@@ -1663,6 +1802,33 @@ mod tests {
     }
 
     #[test]
+    fn oversized_bodies_keep_status_and_route() {
+        let (http, _) = http(vec![
+            Err(Transport::TooLarge(200)),
+            Err(Transport::TooLarge(206)),
+            Err(Transport::TooLarge(401)),
+        ]);
+        assert_eq!(
+            http.refresh(&config(), REFRESH).err(),
+            Some(Failure::OAuth {
+                status: Some(200),
+                reason: OAuthFailure::TooLarge
+            })
+        );
+        assert_eq!(
+            read_failed(http.get(ACCESS, &url(EVENTS_URL))),
+            Failure::CalendarPayload {
+                status: Some(206),
+                events: true
+            }
+        );
+        assert_eq!(
+            http.get(ACCESS, &url(LIST_URL)),
+            Err(ReadError::Unauthorized)
+        );
+    }
+
+    #[test]
     fn get_rejects_a_non_utf8_body() {
         let (http, _) = http(vec![Ok(Reply {
             status: 200,
@@ -1670,7 +1836,10 @@ mod tests {
         })]);
         assert_eq!(
             read_failed(http.get(ACCESS, &url(LIST_URL))),
-            Failure::InvalidResponse
+            Failure::CalendarPayload {
+                status: Some(200),
+                events: false
+            }
         );
     }
 

@@ -273,7 +273,7 @@ struct ReminderDiagnosticsTests {
     @MainActor
     private final class Fixture {
         let directory: URL
-        let domain = "ReminderDiagnosticsTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("ReminderDiagnosticsTests")
         let clock = AdvancingTestClock(Date(timeIntervalSince1970: 2_000_000_000))
         let settings: AppSettingsStore
         let provider = DiagnosticProvider()

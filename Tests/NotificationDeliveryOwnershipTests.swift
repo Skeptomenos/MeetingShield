@@ -620,7 +620,7 @@ struct NotificationDeliveryOwnershipTests {
     @MainActor
     private final class Fixture {
         let directory: URL
-        let domain = "NotificationDeliveryOwnershipTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("NotificationDeliveryOwnershipTests")
         let clock: Clock
         let monitor: SystemEventMonitor
         let notifier: GatedNotifier

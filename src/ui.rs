@@ -708,7 +708,7 @@ mod tests {
         let key = "agenda-tray-scroll-target";
         assert!(rt.try_click(key).is_err());
         for _ in 0..12 {
-            rt.wheel(width / 2., 160., -80.);
+            rt.wheel(width / 2., 280., -80.);
             rt.frame(crate::testkit::FRAME);
             if rt.try_click(key).is_ok() {
                 break;

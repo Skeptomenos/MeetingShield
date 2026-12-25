@@ -161,7 +161,7 @@ struct PersistenceProviderRecoveryTests {
     @Test("Retry applies an unsaved in-memory client change without claiming that settings were saved")
     func deniedSettingsWriteStillAppliesCurrentConfiguration() async throws {
         try #require(geteuid() != 0, "AnyUser write denial requires a non-root process.")
-        let fixture = try Fixture()
+        let fixture = try Fixture(domain: TestPreferences.fixedDomain("PersistenceProviderRecoveryTests"))
         defer { fixture.cleanup() }
         let originalBytes = try JSONEncoder().encode(AppSettingsSnapshot.defaults)
         try fixture.replaceSettings(originalBytes)
@@ -302,12 +302,13 @@ struct PersistenceProviderRecoveryTests {
     @MainActor
     private struct Fixture {
         let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
-        let domain = "PersistenceProviderRecoveryTests.\(UUID().uuidString)"
+        let domain: String
         let directory: URL
         var stateFile: URL { directory.appending(path: "state.json") }
         var preferences: SettingsPreferences { SettingsPreferences(domainName: domain) }
 
-        init() throws {
+        init(domain: String = TestPreferences.domain("PersistenceProviderRecoveryTests")) throws {
+            self.domain = domain
             directory = try TestTempDirectory.make()
         }
 

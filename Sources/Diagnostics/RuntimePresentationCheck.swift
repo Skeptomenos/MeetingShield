@@ -92,7 +92,8 @@ final class RuntimePresentationCheck {
 
     private func replay() async throws {
         let root = FileManager.default.homeDirectoryForCurrentUser
-        let domain = "com.skeptomenos.meetingshield.presentation.\(UUID().uuidString)"
+        // A path keeps the settings file in the isolated home; a plain name lands in the real one.
+        let domain = root.appending(path: "meeting-shield-presentation-settings.\(UUID().uuidString)").path(percentEncoded: false)
         self.domain = domain
         guard UserDefaults(suiteName: domain) != nil else { throw CalendarProviderError.invalidResponse }
         let settings = AppSettingsStore(domainName: domain)

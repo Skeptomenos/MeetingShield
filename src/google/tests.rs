@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 struct Fake {
+    exchange_reply: Mutex<Option<Issued>>,
     records: Mutex<Inventory>,
     reads: Mutex<VecDeque<Result<String, ReadError>>>,
     refreshes: Mutex<VecDeque<Result<Issued, Error>>>,
@@ -41,13 +42,23 @@ impl Api for Arc<Fake> {
         if let Some(run) = hook {
             run();
         }
-        Ok(issued())
+        Ok(self
+            .exchange_reply
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(issued))
     }
-    fn refresh(&self, _: &Config, _: &str) -> Result<Issued, Error> {
+    fn refresh(&self, _: &Config, _: &str) -> Result<Issued, Failure> {
         if let Some(run) = self.on_refresh.lock().unwrap().take() {
             run()
         }
-        self.refreshes.lock().unwrap().pop_front().unwrap()
+        self.refreshes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap()
+            .map_err(access_failure)
     }
     fn get(&self, _: &str, _: &Url) -> Result<String, ReadError> {
         let result = self.reads.lock().unwrap().pop_front().unwrap();
@@ -66,6 +77,35 @@ fn setup() -> (Google, Arc<Fake>) {
         Box::new(fake.clone()),
     );
     (provider, fake)
+}
+
+pub(crate) fn expired_google(
+    config: Config,
+    legacy: bool,
+    owners: ClientOwners,
+    id: &str,
+) -> Result<Google, Error> {
+    let fake = Arc::new(Fake::default());
+    fake.records.lock().unwrap().insert(
+        id.into(),
+        Token {
+            account: Account {
+                id: id.into(),
+                display_name: "Synthetic".into(),
+            },
+            access: "synthetic-expired".into(),
+            refresh: "synthetic-private".into(),
+            expires_at: now() - 60,
+            scope: oauth::SCOPES.join(" "),
+        },
+    );
+    Google::assemble(
+        config,
+        legacy,
+        owners,
+        Box::new(http::tests::rejected_refresh()),
+        move |_, _| Box::new(fake),
+    )
 }
 fn grant() -> Result<oauth::Grant, Error> {
     Ok(oauth::Grant {
@@ -247,13 +287,13 @@ fn unauthorized_retries_once_preserves_refresh_and_flags_only_affected_account()
 #[test]
 fn provider_failures_reach_the_display_without_raw_data() {
     for (failure, label) in [
-        (Failure::Configuration, "Konfiguration"),
+        (Failure::Configuration, "Zugangsdaten"),
         (
             Failure::Http {
                 status: 403,
                 rate_limited: false,
             },
-            "HTTP 403",
+            "Kalenderrechte",
         ),
     ] {
         let (g, f) = setup();
@@ -294,6 +334,107 @@ fn provider_failures_reach_the_display_without_raw_data() {
         assert!(text.contains(label), "{text}");
         assert!(!crate::diagnostics::report(&state).contains("synthetic"));
     }
+}
+
+#[test]
+fn fresh_consent_repairs_an_invalid_prior_scope_when_google_omits_scope() {
+    let (g, f) = setup();
+    login(&g, &f, "a").unwrap();
+    f.records.lock().unwrap().get_mut("a").unwrap().scope = "unverified".into();
+    g.accounts().unwrap();
+    assert_eq!(g.reconnect_required(), ["a"]);
+    *f.exchange_reply.lock().unwrap() = Some(Issued {
+        refresh: Some("fresh-synthetic".into()),
+        ..issued()
+    });
+    login(&g, &f, "a").unwrap();
+    assert!(g.reconnect_required().is_empty());
+    let inventory = f.load().unwrap();
+    assert_eq!(inventory["a"].scope, oauth::SCOPES.join(" "));
+    assert!(inventory["a"].refresh == "fresh-synthetic");
+}
+
+#[test]
+fn fresh_consent_never_relabels_an_unverified_refresh_token() {
+    for scope in [None, Some(oauth::SCOPES.join(" "))] {
+        let (g, f) = setup();
+        login(&g, &f, "a").unwrap();
+        f.records.lock().unwrap().get_mut("a").unwrap().scope = "unverified".into();
+        g.accounts().unwrap();
+        *f.exchange_reply.lock().unwrap() = Some(Issued {
+            scope,
+            refresh: None,
+            ..issued()
+        });
+        assert_eq!(login(&g, &f, "a").err(), Some(Error::Reconnect));
+        assert_eq!(f.load().unwrap()["a"].scope, "unverified");
+        assert_eq!(g.reconnect_required(), ["a"]);
+    }
+}
+
+#[test]
+fn omitted_exchange_refresh_token_requires_a_still_verified_grant() {
+    for rejected in [false, true] {
+        let (g, f) = setup();
+        login(&g, &f, "a").unwrap();
+        if rejected {
+            g.state().unwrap().reconnect.insert("a".into());
+        }
+        *f.exchange_reply.lock().unwrap() = Some(Issued {
+            refresh: None,
+            ..issued()
+        });
+        assert_eq!(
+            login(&g, &f, "a").err(),
+            rejected.then_some(Error::Reconnect)
+        );
+        assert!(f.load().unwrap()["a"].refresh == "fixture");
+    }
+}
+
+#[test]
+fn explicit_invalid_grants_cannot_replace_verified_credentials() {
+    for refresh in [false, true] {
+        let (g, f) = setup();
+        login(&g, &f, "a").unwrap();
+        let invalid = Issued {
+            scope: Some(format!("{} extra", oauth::SCOPES.join(" "))),
+            refresh: Some("unexpected".into()),
+            ..issued()
+        };
+        if refresh {
+            f.records.lock().unwrap().get_mut("a").unwrap().expires_at = 0;
+            f.refreshes.lock().unwrap().push_back(Ok(invalid));
+            assert_eq!(g.transport().get(&request()), Err(Failure::Reconnect));
+        } else {
+            *f.exchange_reply.lock().unwrap() = Some(invalid);
+            assert_eq!(login(&g, &f, "a").err(), Some(Error::Reconnect));
+        }
+        let inventory = f.load().unwrap();
+        assert_eq!(inventory["a"].scope, oauth::SCOPES.join(" "));
+        assert!(inventory["a"].refresh == "fixture");
+    }
+}
+
+#[test]
+fn omitted_refresh_scope_preserves_the_verified_grant() {
+    let (g, f) = setup();
+    login(&g, &f, "a").unwrap();
+    let scope = oauth::SCOPES
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" ");
+    {
+        let mut records = f.records.lock().unwrap();
+        let token = records.get_mut("a").unwrap();
+        token.scope = scope.clone();
+        token.expires_at = 0;
+    }
+    f.refreshes.lock().unwrap().push_back(Ok(issued()));
+    f.reads.lock().unwrap().push_back(Ok("ok".into()));
+    assert!(g.transport().get(&request()).is_ok());
+    assert_eq!(f.records.lock().unwrap()["a"].scope, scope);
 }
 
 #[test]

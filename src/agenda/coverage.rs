@@ -33,6 +33,59 @@ fn fetch_caps_calendar_days_across_dst_and_elapsed_edges() {
 }
 
 #[test]
+fn today_with_a_failed_fetch_reports_unknown_coverage_not_a_range_notice() {
+    let mut s = crate::demo::state();
+    s.settings.visibility.kind = VisibilityKind::Today;
+    s.warnings.agenda_coverage = AgendaCoverage::Unknown;
+    // A failed refresh keeps the last successful window, which lies before now.
+    let yesterday = s.now.date_naive().pred_opt().unwrap();
+    s.warnings.fetch_window = shield_engine::sync::timing::local_day(yesterday, &Local);
+    let today = s.now.date_naive();
+    let coverage = Coverage::new(&s);
+    assert!(!coverage.in_window(today));
+    assert_eq!(
+        coverage.notice(today),
+        Some(("agenda-unknown", "Kalenderdaten nicht bestätigt"))
+    );
+}
+
+#[test]
+fn days_beyond_the_requested_range_keep_the_out_of_range_notice() {
+    let mut s = crate::demo::state();
+    s.settings.visibility.kind = VisibilityKind::NextDays;
+    s.settings.visibility.days = 2;
+    s.warnings.agenda_coverage = AgendaCoverage::Unknown;
+    s.warnings.fetch_window = None;
+    let today = s.now.date_naive();
+    let beyond = today
+        .checked_add_days(chrono::Days::new(3))
+        .expect("date in range");
+    assert_eq!(
+        Coverage::new(&s).notice(beyond),
+        Some(("agenda-unknown", "Außerhalb des angezeigten Zeitraums"))
+    );
+    assert_eq!(
+        Coverage::new(&s).notice(today),
+        Some(("agenda-unknown", "Kalenderdaten nicht bestätigt"))
+    );
+}
+
+#[test]
+fn a_day_inside_the_requested_range_without_evidence_is_partial() {
+    let mut s = crate::demo::state();
+    s.settings.visibility.kind = VisibilityKind::NextDays;
+    s.settings.visibility.days = 3;
+    s.warnings.agenda_coverage = AgendaCoverage::Complete;
+    // The only successful fetch covered today, so tomorrow has no evidence yet.
+    let today = s.now.date_naive();
+    s.warnings.fetch_window = shield_engine::sync::timing::local_day(today, &Local);
+    assert_eq!(
+        Coverage::new(&s).notice(today.succ_opt().unwrap()),
+        Some(("agenda-partial", "Termine möglicherweise unvollständig"))
+    );
+}
+
+#[test]
 fn future_days_need_full_day_evidence() {
     let mut s = crate::demo::state();
     s.warnings.fetch_window = None;
@@ -40,10 +93,18 @@ fn future_days_need_full_day_evidence() {
     s.settings.visibility.days = 3;
     assert!(!Coverage::new(&s).verified(s.now.date_naive().succ_opt().unwrap()));
 }
+
 /// What the agenda can claim about remaining meetings. Never changes the scheduler window.
 pub(super) struct Coverage<'a> {
     state: &'a State,
     today: NaiveDate,
+    /// The end of the range the person asked to see, from the visibility setting alone.
+    requested_end: DateTime<Local>,
+    /// The end of the range fetch evidence supports. Never later than `requested_end`.
+    ///
+    /// A failed refresh leaves the last successful window in place, so this value can lie
+    /// before now. It limits claims about completeness. Only `requested_end` decides
+    /// whether a day is out of range.
     end: DateTime<Local>,
     next_only: bool,
 }
@@ -54,16 +115,26 @@ impl<'a> Coverage<'a> {
         Self {
             state,
             today: state.now.date_naive(),
+            requested_end: visibility.end(state.now),
             end: state.agenda_coverage_end(),
             next_only: visibility.kind == VisibilityKind::NextMeetingOnly,
         }
     }
 
+    /// True when the person's visibility setting includes the day, whatever was fetched.
+    ///
+    /// A day inside this range but without evidence is a coverage problem to disclose, not a
+    /// range problem: a failed fetch must never read as "outside the displayed period". The
+    /// agenda keeps the cached events of such a day and discloses the gap beside them.
+    pub(super) fn requested(&self, day: NaiveDate) -> bool {
+        covers_day(self.requested_end, self.state.now, self.today, day)
+    }
+
+    /// True when fetch evidence covers the day. Test-only: production paints from
+    /// [`Self::requested`] so a stale window cannot hide known meetings.
+    #[cfg(test)]
     pub(super) fn in_window(&self, day: NaiveDate) -> bool {
-        self.end > self.state.now
-            && day >= self.today
-            && (day < self.end.date_naive()
-                || (day == self.end.date_naive() && self.end.time() != NaiveTime::MIN))
+        covers_day(self.end, self.state.now, self.today, day)
     }
 
     pub(super) fn verified(&self, day: NaiveDate) -> bool {
@@ -71,7 +142,7 @@ impl<'a> Coverage<'a> {
     }
 
     pub(super) fn notice(&self, day: NaiveDate) -> Option<(&'static str, &'static str)> {
-        if !self.in_window(day) {
+        if !self.requested(day) {
             return Some(("agenda-unknown", "Außerhalb des angezeigten Zeitraums"));
         }
         // Today's list starts at now. Future dates require a full local day.
@@ -95,4 +166,18 @@ impl<'a> Coverage<'a> {
             AgendaCoverage::Complete => None,
         }
     }
+}
+
+/// Whether `day` falls inside the half-open range `end`, counted from `now`.
+///
+/// An `end` at local midnight excludes its own date; a later `end` includes it partially.
+fn covers_day(
+    end: DateTime<Local>,
+    now: DateTime<Local>,
+    today: NaiveDate,
+    day: NaiveDate,
+) -> bool {
+    end > now
+        && day >= today
+        && (day < end.date_naive() || (day == end.date_naive() && end.time() != NaiveTime::MIN))
 }

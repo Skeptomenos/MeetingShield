@@ -65,8 +65,7 @@ const ACCOUNT_OWNED: &str = "Dieses Google-Konto gehört bereits zu einem andere
 const CONFLICT: &str =
     "Ein anderer Client nutzt diese Google-Anmeldung bereits. Es wurde nichts geändert.";
 const ACCOUNT_UNBOUND: &str = "Dieses Konto gehört nicht zu diesem Client.";
-const CONFIGURATION: &str =
-    "Prüfe die Client-ID und das Client-Secret. Importiere die JSON-Datei erneut.";
+const CONFIGURATION: &str = "Google lehnt die Zugangsdaten ab. Bitte JSON erneuern.";
 const STORAGE: &str = "Der Anmeldespeicher ist nicht verfügbar. Prüfe den Schlüsselbund.";
 const TIMEOUT: &str = "Die Anmeldung hat zu lange gedauert. Versuche es erneut.";
 const OFFLINE: &str = "Google ist gerade nicht erreichbar. Versuche es später erneut.";
@@ -74,13 +73,11 @@ const RECONNECT: &str = "Verbinde das betroffene Google-Konto erneut.";
 const GENERIC: &str = "Google konnte die Anfrage nicht abschließen. Versuche es erneut.";
 const INVENTORY_FAILED: &str = "Die Konten dieses Clients konnten nicht gelesen werden.";
 const REMOVE_FAILED: &str = "Das Konto konnte nicht entfernt werden.";
-const IMPORT_APPLIED: &str = "Client übernommen. Zugangsdaten im Schlüsselbund gespeichert.";
-const IMPORT_FAILED: &str =
-    "Die Datei konnte nicht übernommen werden. Deine Clients bleiben unverändert.";
+const IMPORT_APPLIED: &str = "Zugangsdaten gespeichert.";
+const IMPORT_FAILED: &str = "Datei nicht übernommen. Es wurde nichts geändert.";
 
 /// What one client runtime owns.
 struct Client {
-    missing_secret: bool,
     /// The row instance this runtime was built for.
     instance: u64,
     /// The client's own provider worker.
@@ -176,7 +173,7 @@ impl Runtime {
 
     /// Registers the host wake for every account and calendar worker.
     pub(super) fn set_wake(&mut self, wake: sync::Wake) {
-        *self.keychain.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
+        self.keychain.set_wake(wake.clone());
         self.wake = Some(wake.clone());
         self.sync.set_wake(wake.clone());
         for client in self.clients.values_mut() {
@@ -278,7 +275,17 @@ impl Runtime {
             // A closed write gate never blocks the fetch: only the cache write is gated.
             repaint |= self.sync.poll(state, writes_allowed);
         }
-        repaint
+        self.publish_importing(state) || repaint
+    }
+
+    /// Tells each row whether its file is still being stored, so it offers no second import.
+    fn publish_importing(&self, state: &mut State) -> bool {
+        let mut changed = false;
+        for row in &mut state.edit.google_clients {
+            let importing = self.keychain.saving(&row.id);
+            changed |= std::mem::replace(&mut row.importing, importing) != importing;
+        }
+        changed
     }
 
     // -----------------------------------------------------------------------------------------
@@ -411,7 +418,6 @@ impl Runtime {
         self.clients.insert(
             id.to_owned(),
             Client {
-                missing_secret: false,
                 instance,
                 accounts,
                 calendar: Some(calendar),
@@ -826,12 +832,7 @@ impl Runtime {
             .filter(|identity| state.account_client_id(&identity.id) == Some(id))
             .filter_map(|identity| lifecycle::account(state, identity).ok())
             .collect();
-        let hint = if self.clients.get(id).is_some_and(|c| c.missing_secret) {
-            "Das Client-Secret fehlt. Importiere die JSON-Datei erneut."
-        } else {
-            ""
-        };
-        Self::status(state, id, hint);
+        Self::status(state, id, "");
         let changed = self
             .clients
             .get(id)

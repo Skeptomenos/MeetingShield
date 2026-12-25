@@ -486,7 +486,7 @@ struct NotificationResponseTests {
     @MainActor
     private final class Fixture {
         let directory: URL
-        let domain = "NotificationResponseTests.\(UUID().uuidString)"
+        let domain = TestPreferences.domain("NotificationResponseTests")
         let clock = Clock()
         let routes = Routes()
         let alert = RecordingAlertPresenter()

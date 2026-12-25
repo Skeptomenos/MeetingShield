@@ -15,6 +15,27 @@ enum TestTempDirectory {
     }
 }
 
+enum TestPreferences {
+    /// A settings domain of its own for one test.
+    ///
+    /// The name is an absolute path, so the property list lands in the temporary directory. A plain
+    /// name leaves an empty file in the real `~/Library/Preferences`, even after
+    /// `removePersistentDomain` and even with another home directory.
+    static func domain(_ name: String) -> String {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "MeetingShieldTestPreferences", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appending(path: "\(name).\(UUID().uuidString)").path(percentEncoded: false)
+    }
+
+    /// A plain name, only for tests that need macOS to refuse a write for all users: with a path,
+    /// both users share one file and nothing is refused.
+    ///
+    /// macOS writes the empty file about ten seconds after the test cleared it, so no test can
+    /// remove it. The name is fixed instead: one file per test, however often the tests run.
+    static func fixedDomain(_ name: String) -> String { "MeetingShieldTests.\(name)" }
+}
+
 final class InMemoryKeychain: KeychainStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: String] = [:]
