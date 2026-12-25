@@ -6,6 +6,8 @@
 //! Every case drives the real adapter (`engine_adapter::EngineAdapter`) over the real engine
 //! scheduler, with synthetic events only.
 
+mod diagnostic_privacy;
+
 use chrono::{DateTime, Duration, Local};
 use meeting_shield::demo;
 use meeting_shield::engine_adapter::EngineAdapter;

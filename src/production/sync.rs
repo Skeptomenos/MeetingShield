@@ -65,6 +65,11 @@
 //!   process or its latest fetch failed.
 //! * Status: a failed refresh, a save failure and a lost worker each read as one short
 //!   line. A healthy refresh clears it.
+//! * Diagnostics: every applied turn records each account's own last success, its failure,
+//!   its failure count and the next attempt in [`crate::state::State::diagnostics`]. The
+//!   timestamp is the account's own completion, never the clock, so a failed attempt or a
+//!   peer's success cannot advance or clear it. A superseded generation records nothing, and
+//!   a row leaves with its account: removed, retired and paused accounts are dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -85,8 +90,8 @@ use shield_engine::sync::{
 
 use crate::engine_adapter::{local_time, view_link};
 use crate::state::{
-    AgendaCoverage, Busy, Calendar, CalendarAccess, CalendarOptions, Event, EventType, Rsvp, State,
-    VisibilityKind,
+    Account, AgendaCoverage, Busy, Calendar, CalendarAccess, CalendarOptions, Event, EventType,
+    Rsvp, State, VisibilityKind,
 };
 
 /// One short status line for a refresh that could not complete.
@@ -589,7 +594,7 @@ impl Runtime {
     ///
     /// Returns true when something a view paints changed.
     pub fn poll(&mut self, state: &mut State) -> bool {
-        let mut repaint = false;
+        let mut repaint = retain_diagnostics(state, &BTreeSet::new());
 
         if !self.stopped {
             self.request_if_inputs_changed(state);
@@ -790,7 +795,8 @@ impl Runtime {
                 AgendaCoverage::Partial
             };
             if publish {
-                repaint = publish_view(state, &view, &self.fresh);
+                repaint |= record_diagnostics(state, &view, |_| self.coordinator.next_refresh_at());
+                repaint |= publish_view(state, &view, &self.fresh);
             }
         }
 
@@ -816,7 +822,9 @@ impl Runtime {
         let now = state.now.timestamp();
         let view = self.coordinator.view(now);
         self.view_status = refresh_status(&view);
-        publish_view(state, &view, &self.fresh)
+        let mut repaint = record_diagnostics(state, &view, |_| self.coordinator.next_refresh_at());
+        repaint |= publish_view(state, &view, &self.fresh);
+        repaint
     }
 
     fn save_cache(&mut self) {
@@ -1165,6 +1173,7 @@ impl Combined {
     pub(super) fn poll(&mut self, state: &mut State, writes_allowed: bool) -> bool {
         self.writes_allowed = writes_allowed;
         self.route(state);
+        let mut repaint = retain_diagnostics(state, &self.retired);
         for entry in self.clients.values_mut().filter(|entry| !entry.draining) {
             entry.runtime.pump(state);
             if entry.runtime.take_cache_dirty() {
@@ -1172,7 +1181,7 @@ impl Combined {
             }
         }
         let merged = self.merged(state);
-        let mut repaint = self.publish_merged(state, &merged);
+        repaint |= self.publish_merged(state, &merged);
         self.save_if_due();
         repaint |= self.publish_warnings(state, &merged);
         repaint
@@ -1208,6 +1217,7 @@ impl Combined {
     pub(super) fn settle(&mut self, state: &mut State) -> bool {
         self.writes_allowed = true;
         self.route(state);
+        let mut repaint = retain_diagnostics(state, &self.retired);
         loop {
             let mut waited = false;
             for entry in self.clients.values_mut() {
@@ -1226,7 +1236,7 @@ impl Combined {
             }
         }
         let merged = self.merged(state);
-        let mut repaint = self.publish_merged(state, &merged);
+        repaint |= self.publish_merged(state, &merged);
         self.save_if_due();
         repaint |= self.publish_warnings(state, &merged);
         repaint
@@ -1379,7 +1389,15 @@ impl Combined {
     }
 
     fn publish_merged(&mut self, state: &mut State, merged: &Merged) -> bool {
-        publish_agenda(state, &merged.view, merged.events.clone())
+        // The global minimum wakes the host. Only the owning client can promise a retry.
+        let mut changed = record_diagnostics(state, &merged.view, |id| {
+            self.clients
+                .values()
+                .find(|entry| !entry.draining && entry.scope.contains(id))
+                .and_then(|entry| entry.runtime.next_refresh_at())
+        });
+        changed |= publish_agenda(state, &merged.view, merged.events.clone());
+        changed
     }
 
     fn publish_warnings(&mut self, state: &mut State, merged: &Merged) -> bool {
@@ -1521,6 +1539,48 @@ fn scope_for(state: &State, client: &str) -> BTreeSet<String> {
         .filter(|account| state.account_client_id(&account.id) == Some(client))
         .map(|account| account.id.clone())
         .collect()
+}
+
+/// Records one published view's per-account refresh state into the diagnostics the person sees.
+///
+/// `fetched_at` is the account's own last successful completion, read from the cache, so a
+/// failed attempt passes the older time it could not replace. `deadline` is the next attempt
+/// the coordinator has armed, recorded only for an account that failed. Only a published
+/// generation reaches this call: a superseded result writes nothing.
+fn record_diagnostics(
+    state: &mut State,
+    view: &View,
+    deadline: impl Fn(&str) -> Option<i64>,
+) -> bool {
+    let mut changed = false;
+    for (id, status) in &view.accounts {
+        changed |= state.diagnostics.record(
+            id,
+            status.fetched_at,
+            status.failure,
+            status.failure_count,
+            status.failure.and_then(|_| deadline(id)),
+        );
+    }
+    changed
+}
+
+/// Drops the diagnostics of accounts this turn cannot fetch.
+///
+/// A removed, retired or paused account keeps no row: it would describe a fetch that can no
+/// longer happen, and a paused account must not look like a retrying one. A live account's row
+/// is read back from its cache when the inventory returns, so the drop costs nothing.
+fn retain_diagnostics(state: &mut State, retired: &BTreeSet<String>) -> bool {
+    if retired.is_empty() {
+        return state.diagnostics.retain_accounts(&state.accounts);
+    }
+    let live: Vec<Account> = state
+        .accounts
+        .iter()
+        .filter(|account| !retired.contains(&account.id))
+        .cloned()
+        .collect();
+    state.diagnostics.retain_accounts(&live)
 }
 
 /// The weaker of two coverage claims.

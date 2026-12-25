@@ -1093,6 +1093,10 @@ pub struct Settings {
     pub google_client_id: String,
     /// Every saved desktop client ID, in the order the surface shows them.
     pub google_client_ids: Vec<String>,
+    /// Public IDs whose previous Keychain item must be deleted before reuse.
+    pub pending_secret_deletions: Vec<String>,
+    /// Until registration commits, a crash must turn a new item into a cleanup request.
+    pub(crate) staged_secret_imports: Vec<String>,
     /// Account to client bindings, as `(account_id, client_id)`. One account has one owner.
     pub google_account_clients: Vec<(String, String)>,
     /// The client that owns the original unscoped credential store.
@@ -1129,6 +1133,8 @@ impl Default for Settings {
             profiles: Vec::new(),
             google_client_id: String::new(),
             google_client_ids: Vec::new(),
+            pending_secret_deletions: Vec::new(),
+            staged_secret_imports: Vec::new(),
             google_account_clients: Vec::new(),
             legacy_google_client: None,
             google_clients_migrated: false,
@@ -1253,6 +1259,8 @@ impl MonthView {
 /// `.text()`; the shell commits it with an action.
 #[derive(Clone, Debug, Default)]
 pub struct EditBuffers {
+    /// Session-only feedback from the anonymous report save dialog.
+    pub diagnostic_export_status: Option<String>,
     pub account_nickname: TextEdit,
     pub calendar_alias: TextEdit,
     pub google_client_id: TextEdit,
@@ -1644,6 +1652,7 @@ pub struct State {
     pub agenda_details: Option<String>,
     pub next_focus: Option<String>,
     pub health: Health,
+    pub diagnostics: crate::diagnostics::Diagnostics,
     pub warnings: Warnings,
     pub notification: NotificationRoute,
     pub presentation_mode: bool,
@@ -2388,6 +2397,7 @@ impl State {
     /// calendars, meetings, nickname and calendar aliases with it, so no local name or
     /// meeting outlives the access behind it. Inventory reads may overlap a sign-in.
     pub fn publish_accounts(&mut self, accounts: Vec<Account>) {
+        self.diagnostics.retain_accounts(&accounts);
         let changed = self.accounts != accounts;
         if changed {
             self.warnings.agenda_coverage = AgendaCoverage::Unknown;
@@ -2923,10 +2933,7 @@ impl State {
                 }
             },
             Action::CopyHealthSummary => {
-                let summary = format!(
-                    "{}\n{}\n{}",
-                    self.health.title, self.health.coverage, self.health.schedule
-                );
+                let summary = crate::diagnostics::report(self);
                 self.effect(Effect::CopyToClipboard(summary));
             }
             Action::TogglePresentation(on) => {
@@ -3428,6 +3435,9 @@ impl State {
                 self.settings
                     .google_client_ids
                     .retain(|saved| saved != &client);
+                if !self.settings.pending_secret_deletions.contains(&client) {
+                    self.settings.pending_secret_deletions.push(client.clone());
+                }
                 self.edit.google_clients.retain(|row| row.id != client);
                 self.edit
                     .client_commands
@@ -3518,6 +3528,7 @@ impl State {
             Action::SetAccountEnabled { account, enabled } => {
                 if let Some(entry) = self.accounts.iter_mut().find(|a| a.id == account) {
                     entry.enabled = enabled;
+                    self.diagnostics.retain_accounts(&self.accounts);
                     self.warnings.agenda_coverage = AgendaCoverage::Unknown;
                 }
                 self.save();
@@ -3761,6 +3772,7 @@ impl Default for State {
             agenda_details: None,
             next_focus: None,
             health: Health::default(),
+            diagnostics: Default::default(),
             warnings: Warnings::default(),
             notification: NotificationRoute::default(),
             presentation_mode: false,
@@ -4030,6 +4042,18 @@ mod tests {
         assert!(s.alert.is_empty() && s.effects.is_empty());
         assert_eq!(s.health.level, HealthLevel::Unavailable);
         assert!(s.health.actions.contains(&HealthAction::OpenSettings));
+    }
+
+    #[test]
+    fn copying_diagnostics_never_forwards_free_form_health_text() {
+        let mut state = State::default();
+        state.health.title = "private@example.invalid".into();
+        state.health.coverage = "https://example.invalid/private".into();
+        state.health.schedule = "private meeting".into();
+        let effects = state.dispatch(Action::CopyHealthSummary);
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::CopyToClipboard(text) if !text.contains("private") && !text.is_empty()
+        )));
     }
 
     #[test]

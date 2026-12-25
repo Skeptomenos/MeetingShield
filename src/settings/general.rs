@@ -19,6 +19,7 @@ const MISSING_PROFILE_LABEL: &str = "Nicht verfügbar";
 /// The Allgemein pane: every menu preference, then privacy and the one reset.
 pub(crate) fn view(state: &State, p: Tok) -> El {
     controls::scroll_page([
+        super::export::section(state, p),
         menu_preferences(state, p),
         super::menu_bar::window(state, p),
         privacy(p),
@@ -84,7 +85,7 @@ fn notifications(state: &State, p: Tok) -> El {
     });
     match &state.warnings.notification {
         Some(warning) => col().w_full().child(shortcut).child(
-            text(warning)
+            text(crate::agenda::german_status(warning))
                 .key("notifications-status")
                 .w_full()
                 .font(type_::LABEL)
@@ -215,7 +216,7 @@ fn privacy(p: Tok) -> El {
         .gap(space::S2);
     for (index, line) in [
         "Nur Lesezugriff auf Kalender. Meeting Shield erstellt, ändert oder löscht keine Termine.",
-        "OAuth-Token bleiben im Schlüsselbund. Der begrenzte Kalender-Cache bleibt auf diesem Mac.",
+        "Der macOS-Schlüsselbund speichert die Google-Zugangsdaten pro Client. Kalenderdaten bleiben auf diesem Mac.",
         "Termintitel, Beschreibungen, Teilnehmer und Links werden standardmäßig nicht protokolliert.",
     ]
     .into_iter()

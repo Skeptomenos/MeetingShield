@@ -35,6 +35,13 @@ fn an_external_secret_is_never_reused_for_another_client() {
         _ => None,
     };
     assert!(desktop_secret_for("second", read).is_none());
+    assert!(
+        desktop_secret_for("first", |key| match key {
+            "MEETING_SHIELD_GOOGLE_CLIENT_ID" => Some(" first ".into()),
+            _ => Some("synthetic-marker".into()),
+        })
+        .is_none()
+    );
     assert!(desktop_secret_for("first", read).is_some());
     for paired in [None, Some("another")] {
         assert!(
@@ -51,7 +58,7 @@ fn an_external_secret_is_never_reused_for_another_client() {
 }
 
 fn desktop_secret_for(client: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
-    if read("MEETING_SHIELD_GOOGLE_CLIENT_ID")?.trim() != client {
+    if read("MEETING_SHIELD_GOOGLE_CLIENT_ID")? != client {
         return None;
     }
     desktop_secret(read)
@@ -65,33 +72,9 @@ fn manual_config(client: &str) -> Config {
     Config::new(client.to_owned(), secret)
 }
 
-/// The session configuration for one saved client ID.
-///
-/// The public ID is the whole configuration. A secret is added only when the environment
-/// names this **exact** client: the environment value is compared byte for byte, so one
-/// client can never pick up another client's secret through a trimmed or loosely matched
-/// value. A missing or unpaired secret is not an error; the import path supplies the secret
-/// when the person chose a file.
+/// Fallback for an absent Keychain item. A failed read must never reach this path.
 pub(super) fn persisted(client: &str) -> Config {
-    Config::new(client.to_owned(), environment_secret(client))
-}
-
-#[cfg(not(test))]
-fn environment_secret(client: &str) -> Option<String> {
-    if std::env::var("MEETING_SHIELD_GOOGLE_CLIENT_ID")
-        .ok()
-        .as_deref()
-        != Some(client)
-    {
-        return None;
-    }
-    let secret = std::env::var("MEETING_SHIELD_GOOGLE_CLIENT_SECRET").ok()?;
-    (!secret.trim().is_empty()).then(|| secret.trim().to_owned())
-}
-
-#[cfg(test)]
-fn environment_secret(_client: &str) -> Option<String> {
-    None
+    manual_config(client)
 }
 
 #[cfg(test)]

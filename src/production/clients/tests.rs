@@ -22,6 +22,19 @@ const B: &str = "100000000002-beta.apps.googleusercontent.com";
 const HOLD: &str = "synthetic-hold-marker";
 
 #[test]
+fn rejected_import_does_not_add_a_half_configured_client() {
+    let mut runtime = Runtime {
+        factory: Some(Box::new(|_, _, _| Err(Error::Storage))),
+        ..Default::default()
+    };
+    let mut state = State::default();
+    let mut imports = BTreeMap::from([(A.to_owned(), Config::new(A.into(), Some(HOLD.into())))]);
+    runtime.poll(&mut state, &mut imports, true);
+    assert!(state.settings.google_client_ids.is_empty());
+    assert!(state.warnings.oauth_import.is_some());
+}
+
+#[test]
 fn failed_builds_retry_on_their_deadline_only() {
     let (send, calls) = mpsc::channel();
     let mut runtime = Runtime {
@@ -566,10 +579,93 @@ fn a_conflicting_sign_in_is_refused_with_safe_feedback() {
             .any(|row| row.id == A && row.status.is_some())
     });
     assert_eq!(harness.row(A).status.as_deref(), Some(super::CONFLICT));
+    let report = crate::diagnostics::report(&harness.state);
+    assert!(report.contains("event=client_recovery result=ok"));
+    assert!(report.contains("event=authentication result=conflict"));
     assert!(!harness.row(A).connecting);
     assert!(harness.state.accounts.is_empty(), "nothing was adopted");
     assert_eq!(harness.row(B).status, None);
     assert!(!format!("{:?}", harness.state).contains(HOLD));
+}
+
+#[test]
+fn a_new_import_waits_for_durable_storage_and_rejects_overlapping_rotation() {
+    struct Held {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+    impl crate::google::ClientSecrets for Held {
+        fn load(&self, _: &str) -> Result<Option<Config>, Error> {
+            Ok(None)
+        }
+        fn save(&self, config: &Config) -> Result<(), Error> {
+            assert_eq!(config.client_id(), A);
+            self.entered.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        }
+        fn remove(&self, _: &str) -> Result<(), Error> {
+            Err(Error::Storage)
+        }
+    }
+    let mut h = Harness::new(&[], &[]);
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    h.runtime.secrets = Some(Arc::new(Held {
+        entered,
+        release: Mutex::new(wait),
+    }));
+    let import = || Config::new(A.into(), Some(HOLD.into()));
+    h.imports.insert(A.into(), import());
+    h.runtime.poll(&mut h.state, &mut h.imports, true);
+    h.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.runtime.poll(&mut h.state, &mut h.imports, true);
+    assert!(started.try_recv().is_err());
+    h.runtime.settings_result(&mut h.state, true);
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(h.state.google_clients().is_empty());
+    assert_eq!(h.recoveries(A), 0);
+    h.imports.insert(A.into(), import());
+    h.runtime.poll(&mut h.state, &mut h.imports, true);
+    let queued = !h.imports.is_empty();
+    h.state.preview = crate::state::Preview::Alert;
+    release.send(()).unwrap();
+    h.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.runtime.poll(&mut h.state, &mut h.imports, true);
+    assert!(h.state.google_clients().is_empty());
+    assert!(!h.runtime.clients.contains_key(A));
+    assert_ne!(
+        h.state.warnings.oauth_import.as_deref(),
+        Some(super::IMPORT_APPLIED)
+    );
+    h.state.preview = crate::state::Preview::Off;
+    h.runtime.poll(&mut h.state, &mut h.imports, true);
+    assert!(h.state.google_client_mut(A).is_some());
+    assert!(!h.runtime.clients.contains_key(A));
+    h.runtime.settings_result(&mut h.state, false);
+    assert!(!h.runtime.clients.contains_key(A));
+    assert_ne!(
+        h.state.warnings.oauth_import.as_deref(),
+        Some(super::IMPORT_APPLIED)
+    );
+    h.runtime.settings_result(&mut h.state, true);
+    assert!(
+        !queued,
+        "a second file cannot silently replace the pending import"
+    );
+    h.wait("first import", |state| {
+        state.google_clients().iter().any(|row| row.ready)
+    });
+    assert_eq!(h.recoveries(A), 1);
+    assert_eq!(
+        h.state.warnings.oauth_import.as_deref(),
+        Some(super::IMPORT_APPLIED)
+    );
+    assert!(!format!("{:?}", h.state).contains(HOLD));
 }
 
 #[test]

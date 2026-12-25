@@ -78,6 +78,12 @@ Native verification target: confirm `script/build_and_run.sh` selects Rune by de
 
 Open the Settings preview and compare it with the shared Rune Shield. Confirm that preview actions neither launch a browser nor alter live reminders. `script/rune_native_window_check.sh` alone covers only strip size and exit. Headless checks cannot establish menu bar anchoring, focus dismissal, settings window behavior or overlay placement across displays.
 
+### Window recovery and diagnostics
+
+Check quiet login, missing tray recovery and repeated Finder reopen with Settings hidden and visible. Reopen during a Shield, strip or browser recovery must wait without dismissing it. Close preview with the native window control and verify normal agenda actions resume.
+
+From agenda status, choose **Diagnoseexport …**. Verify **Allgemein** opens without a picker. Choose **Anonymen Bericht sichern…**, cancel, then repeat and save locally. Verify cancellation creates no report. Check exported content separately with synthetic privacy markers.
+
 ### Multiple Google desktop clients
 
 Use synthetic providers, temporary stores and fake Keychain services for [client isolation](TECH.md#google-desktop-clients). The following regression cases are defined in source. Record execution results separately.
@@ -85,8 +91,10 @@ Use synthetic providers, temporary stores and fake Keychain services for [client
 - `src/storage.rs` and `src/google/` cover legacy ownership, unbound accounts and separate token stores. Check restart with and without a saved client ID. Inspect synthetic persistence for leaked desktop secrets, JSON and paths.
 - `src/production/tests/clients.rs` exercises two clients with two accounts each, one agenda, isolated cancellation, wrong targets and removal across restart. `src/production/sync/tests.rs` covers held and failed refreshes and preservation of other clients’ cached meetings.
 - Verify identical calendar names and shared IDs remain independently selectable. Trigger simultaneous alerts across clients and dismiss only one. Exercise same-ID reimport, wrong-client JSON, duplicate manual submission and cancellation with late callbacks.
+- Exercise restart without reimport, same-ID rotation, denied writes, absent secrets and client versus account removal with a fake Keychain. Deny deletion, restart, re-add the ID and restore access. Verify cleanup precedes reuse and the next rotation survives restart. Open preview during a new import. Check both closing preview and quitting before registration, including failed settings writes.
+- Simulate a missing secret and HTTP 403. Verify the affected account’s German remedy and unchanged last success. Check that peer success cannot advance it. Run `rune-tests/diagnostic_privacy.rs` against synthetic markers and inspect structured logs separately.
 
-Live checks remain open: with separate approval, connect accounts under distinct clients, relaunch, reload required JSON files, confirm Keychain recovery and verify combined reminders while one client needs reconnection.
+Live checks remain open: with separate approval, connect accounts under distinct clients, relaunch without reimport, confirm Keychain recovery and verify combined reminders while one client needs reconnection.
 
 Follow the [Rune isolation constraints](TECH.md#rune-rewrite). Only with separate approval, verify [production setup](../README.md#connect-google-calendar-in-rune), browser consent, Keychain persistence across relaunch, calendar refresh and recovery after network loss. Check notification delivery and multi-display behavior on macOS separately. Record outcomes without credentials, calendar data or meeting links. Leave unexercised paths open.
 

@@ -24,6 +24,16 @@ Keep the Swift app as the behavioral reference. The Rust executable in `src/` ow
 
 Target launch behavior: `script/build_and_run.sh` builds and launches Rune by default. Native runtime checks also default to Rune. Require an explicit selection for the legacy Swift path. Settings preview must render the same Shield as a real alert with synthetic data, without opening meeting links or changing live reminders.
 
+### Window recovery and diagnostics
+
+Login stays quiet when the menu bar item is available. If tray setup fails, request Settings on the first poll. Finder reopen brings Settings forward even when already open. Defer focus while a Shield, join strip or browser recovery needs attention. Native close, tray navigation and reopen clear preview state so normal actions resume.
+
+The agenda status action **Diagnoseexport …** opens **Allgemein** without starting a save. Only **Anonymen Bericht sichern…** opens the local save dialog. Cancelling leaves no report.
+
+Each enabled account shows its own last successful refresh in local time or **Noch nie**. Failures retain that time and show a German remedy, HTTP status and retry time when available. Paused accounts show **Aktualisierung pausiert**.
+
+Recovery and authentication log fixed operation and result codes. Refresh records add HTTP status, failure count and retry presence. The anonymous report includes issue flags and coarse success ages for enabled accounts. Exclude exact timestamps, identifiers, credentials, URLs, paths, request or response content and meeting details.
+
 ### Compact agenda target
 
 Show the next meeting’s title, time, countdown and **Beitreten** action together. Use a colored calendar dot with source details on demand. Place **Heute** in the date navigation. When attention is needed, show one orange warning beside the month. Opening it reveals status and remedies. Give each toolbar icon a German hover label.
@@ -32,7 +42,11 @@ Show the next meeting’s title, time, countdown and **Beitreten** action togeth
 
 In **Google-Konten → JSON hinzufügen**, choose a Google OAuth **Desktop app** export. Select **+ Konto** on the intended client to start sign-in. **JSON erneuern** requires the selected client’s ID. Cancellation, invalid JSON or a mismatched ID leaves existing clients intact. Expand **Client-ID eingeben** for manual setup. This field only adds a public ID. Blank input leaves saved clients unchanged.
 
-Preferences retain ordered public IDs and explicit account bindings. Imported desktop secrets stay in the individual provider’s memory for the session. **After restart, reload each JSON file whose secret is needed.** A provider rebuilt from a saved ID can use `MEETING_SHIELD_GOOGLE_CLIENT_SECRET` only if `MEETING_SHIELD_GOOGLE_CLIENT_ID` matches exactly. Environment variables alone add no client. Keep both variables out of child processes.
+Preferences retain ordered public IDs and explicit account bindings. Store imported desktop secrets per client in macOS Keychain. Save a replacement before switching providers. A denied write preserves the previous configuration. On restart, a failed read blocks only that client. If the item is absent, a saved ID may use `MEETING_SHIELD_GOOGLE_CLIENT_SECRET` only when `MEETING_SHIELD_GOOGLE_CLIENT_ID` matches exactly. For older clients missing a required secret, use **JSON erneuern** once. Keep both variables out of child processes.
+
+Removing an account retains the client secret. Client removal saves the public ID in `pending_secret_deletions` in the same atomic settings write that removes the client. A denied deletion raises a warning. Rune retries after 30 seconds and on restart. Reuse waits until deletion succeeds and settings record its completion.
+
+For a new JSON import, Rune checks that the Keychain item is absent, then saves a cleanup marker before writing the secret. Registration replaces the marker with the public client ID in one settings write. Workers start after that write succeeds. Alert preview defers registration. If Rune quits before registration, startup cleans up the unfinished import. Rotation of an existing client does not create a cleanup marker.
 
 On first load of legacy Rune settings, the saved single client ID binds its existing accounts and reserves the original Rune Keychain service, `com.skeptomenos.meetingshield.rune.keychain`. Without a saved ID, accounts stay unbound even after adding a client. Other clients use separate Keychain services derived from their public IDs. Removing the original client never transfers its service. Swift tokens remain separate. [Reconnect Swift accounts](../README.md#connect-google-calendar-in-rune) using PKCE, a loopback callback and only `calendar.events.readonly` and `calendar.calendarlist.readonly`.
 

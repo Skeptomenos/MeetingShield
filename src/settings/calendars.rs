@@ -112,7 +112,7 @@ fn empty(p: Tok) -> El {
         .child(caption(
             p,
             "client-privacy",
-            "Gespeichert wird nur die öffentliche Client-ID. Das Client-Geheimnis bleibt in dieser Sitzung und wird nie gespeichert. Nach einem Neustart: „JSON erneuern“.",
+            "Meeting Shield speichert die Zugangsdaten pro Client im macOS-Schlüsselbund. Für bestehende Clients ohne gespeicherte Zugangsdaten wähle einmal „JSON erneuern“.",
         ))
 }
 
@@ -201,6 +201,7 @@ fn client_status(client: &GoogleClient) -> Option<String> {
     match client.status.as_deref() {
         Some(status) if !status.trim().is_empty() => Some(status.to_string()),
         _ if client.connecting => Some("Warte auf die Google-Anmeldung…".to_string()),
+        _ if !client.ready => Some("Noch nicht bereit. Fehlen die Zugangsdaten im Schlüsselbund, wähle einmal „JSON erneuern“.".into()),
         _ => None,
     }
 }
@@ -408,6 +409,26 @@ fn account_group(
 ) -> El {
     let id = account.id.clone();
     let mut rows: Vec<El> = vec![account_identity(state, p, account)];
+    let diagnosis = crate::diagnostics::account_lines(state, &id);
+    if !diagnosis.is_empty() {
+        let failed = state.diagnostics.failure(&id).is_some();
+        rows.push(
+            col()
+                .key(format!("account-{id}-diagnosis"))
+                .w_full()
+                .px(space::S3)
+                .pb(space::S1)
+                .gap(2.)
+                .children(diagnosis.into_iter().enumerate().map(|(index, line)| {
+                    text(line)
+                        .key(format!("account-{id}-diagnosis-{index}"))
+                        .w_full()
+                        .font(type_::LABEL)
+                        .color(if failed { p.warning } else { p.text2 })
+                        .wrap()
+                })),
+        );
+    }
     if state.edit.nickname_target.as_deref() == Some(id.as_str()) {
         rows.push(account_options(state, p, account, client));
     }
@@ -419,13 +440,9 @@ fn account_group(
         .collect();
     if calendars.is_empty() {
         rows.push(
-            caption(
-                p,
-                "no-calendars",
-                "Keine Kalender verfügbar. Verbinde das Konto neu oder prüfe den Kalenderzugriff.",
-            )
-            .px(space::S3)
-            .py(space::S1),
+            caption(p, "no-calendars", "Keine Kalender verfügbar.")
+                .px(space::S3)
+                .py(space::S1),
         );
     }
     let mut used = Vec::new();
@@ -2487,22 +2504,66 @@ mod tests {
 
     /// A pane with no client and no account says what to do, and offers the manual entry.
     #[test]
-    fn first_run_explains_the_local_json_and_the_transient_secret() {
+    fn account_diagnosis_keeps_the_last_success_and_only_the_failing_accounts_solution() {
+        let mut state = two_clients();
+        let now = state.now.timestamp();
+        state
+            .diagnostics
+            .record("studio", Some(now - 90), None, 0, None);
+        state
+            .diagnostics
+            .record("personal", Some(now - 40), None, 0, None);
+        state.diagnostics.record(
+            "studio",
+            None,
+            Some(shield_engine::sync::Failure::Reconnect),
+            1,
+            None,
+        );
+        let expected = crate::diagnostics::account_lines(&state, "studio");
+        assert_eq!(expected.len(), 3);
+        let mut rt = pane(state);
+        rt.frame(0.);
+        for (i, line) in expected.iter().enumerate() {
+            let key = format!("account-studio-diagnosis-{i}");
+            assert_eq!(text_of(&rt, &key).as_ref(), Some(line));
+            let [x, _, w, _] = rect(&rt, &key);
+            assert!(x >= 0. && x + w <= PANE.0 + 0.5);
+        }
+        assert!(
+            text_of(&rt, "account-personal-diagnosis-0")
+                .unwrap()
+                .contains("Zuletzt erfolgreich")
+        );
+        assert!(rt.find("account-personal-diagnosis-1").is_none());
+        rt.update(|s, _| {
+            s.diagnostics.record("studio", Some(now), None, 0, None);
+        });
+        rt.frame(0.);
+        rt.frame(0.5);
+        assert!(text_of(&rt, "account-studio-diagnosis-1").is_none());
+        assert!(text_of(&rt, "account-studio-diagnosis-2").is_none());
+        assert!(rt.state.effects.is_empty());
+    }
+
+    #[test]
+    fn first_run_explains_per_client_keychain_and_once_only_json_renewal() {
         let mut rt = pane(State::default());
         rt.frame(0.);
         let joined = texts(&rt).join("\n");
         for phrase in [
             "Desktop-App",
-            "nur die öffentliche Client-ID",
-            "nie gespeichert",
-            "dieser Sitzung",
-            "Nach einem Neustart",
+            "Schlüsselbund",
+            "pro Client",
+            "einmal",
+            "JSON erneuern",
         ] {
             assert!(joined.contains(phrase), "missing {phrase:?} in {joined:?}");
         }
         for element in rt.elements() {
             let Some(text) = element.text else { continue };
-            if text.contains("öffentliche Client-ID") || text.contains("Client-Geheimnis") {
+            assert!(!text.contains("dieser Sitzung") && !text.contains("nie gespeichert"));
+            if text.contains("Schlüsselbund") {
                 assert!(
                     inside(element.rect, PANE),
                     "the explanation is clipped: {text:?} at {:?}",

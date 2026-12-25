@@ -238,12 +238,64 @@ fn unauthorized_retries_once_preserves_refresh_and_flags_only_affected_account()
         refresh: None,
         ..issued()
     }));
-    assert!(g.transport().get(&request()).is_err());
+    assert_eq!(g.transport().get(&request()), Err(Failure::Reconnect));
     assert_eq!(g.reconnect_required(), ["a"]);
     assert!(!f.records.lock().unwrap()["a"].refresh.is_empty());
     login(&g, &f, "a").unwrap();
     assert!(g.reconnect_required().is_empty());
 }
+#[test]
+fn provider_failures_reach_the_display_without_raw_data() {
+    for (failure, label) in [
+        (Failure::Configuration, "Konfiguration"),
+        (
+            Failure::Http {
+                status: 403,
+                rate_limited: false,
+            },
+            "HTTP 403",
+        ),
+    ] {
+        let (g, f) = setup();
+        login(&g, &f, "a").unwrap();
+        if failure == Failure::Configuration {
+            assert!(!g.0.config.has_secret());
+            f.records.lock().unwrap().get_mut("a").unwrap().expires_at = 0;
+            f.refreshes
+                .lock()
+                .unwrap()
+                .push_back(Err(Error::Configuration));
+        } else {
+            f.reads
+                .lock()
+                .unwrap()
+                .push_back(Err(ReadError::Failed(failure)));
+        }
+        let mut state = crate::demo::state();
+        state.accounts.truncate(1);
+        state.accounts[0].id = "a".into();
+        state.accounts[0].enabled = true;
+        state.calendars.clear();
+        let mut runtime = crate::production::sync::Runtime::new(
+            g.transport(),
+            Default::default(),
+            Default::default(),
+        );
+        runtime.set_writes_allowed(false);
+        let (tx, rx) = mpsc::channel();
+        runtime.set_completion_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        runtime.request(&state);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        runtime.poll(&mut state);
+        assert_eq!(state.diagnostics.failure("a"), Some(failure));
+        let text = crate::diagnostics::account_lines(&state, "a").join(" ");
+        assert!(text.contains(label), "{text}");
+        assert!(!crate::diagnostics::report(&state).contains("synthetic"));
+    }
+}
+
 #[test]
 fn transient_refresh_failure_recovers_and_revocation_is_scoped() {
     let (g, f) = setup();
@@ -257,9 +309,9 @@ fn transient_refresh_failure_recovers_and_revocation_is_scoped() {
         .unwrap()
         .extend([Err(Error::Network), Err(Error::Reconnect)]);
     let mut transport = g.transport();
-    assert!(transport.get(&request()).is_err());
+    assert_eq!(transport.get(&request()), Err(Failure::Network));
     assert!(g.reconnect_required().is_empty());
-    assert!(transport.get(&request()).is_err());
+    assert_eq!(transport.get(&request()), Err(Failure::Reconnect));
     assert_eq!(g.reconnect_required(), ["a"]);
     g.remove("a").unwrap();
     assert!(g.reconnect_required().is_empty());

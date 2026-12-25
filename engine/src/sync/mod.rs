@@ -27,15 +27,49 @@ pub struct Window {
     pub end: i64,
 }
 
+/// Why one account's refresh did not produce a snapshot.
+///
+/// The classes a host shows a person must tell apart are separate values: a peer
+/// that answered carries its exact [`Failure::Http`] status, a transport that never
+/// answered is [`Failure::Timeout`], [`Failure::Network`] or [`Failure::Offline`],
+/// and a local problem is [`Failure::Configuration`], [`Failure::Reconnect`] or
+/// [`Failure::Storage`]. A caller can classify without a second inspection of the
+/// response, and never has to guess a status from a coarse class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
+    /// No route to the peer. The request never left this machine or found no network.
     Offline,
+    /// The peer could not serve the read. Kept for callers that predate [`Failure::Http`].
     Unavailable,
+    /// The peer asked to slow down. Kept for callers that predate [`Failure::Http`].
     RateLimited,
     InvalidResponse,
     Pagination,
     Conflict,
     InvalidWindow,
+    /// The client configuration cannot be used: a missing or malformed client id,
+    /// secret or redirect. Nothing was sent, and a retry cannot succeed.
+    Configuration,
+    /// The account's stored grant is no longer usable. Only a new sign-in helps.
+    Reconnect,
+    /// A local store could not be read or written: the cache, or the credential store.
+    /// The read may have succeeded, but its result could not be kept.
+    Storage,
+    /// The peer answered nothing inside the request bound.
+    Timeout,
+    /// The request failed in transit for another reason: a reset connection, name
+    /// resolution, a TLS refusal or a truncated body.
+    Network,
+    /// The peer answered with an HTTP error status other than 401.
+    ///
+    /// `status` is the status exactly as received and `rate_limited` says whether the
+    /// answer is Google's rate limit (429, or a 403 carrying a quota reason), so a host
+    /// can report the answer and choose its next action without re-reading the body.
+    /// A 401 is not this variant: it is a retryable authentication answer.
+    Http {
+        status: u16,
+        rate_limited: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -158,6 +192,13 @@ pub struct Completion {
 pub struct AccountStatus {
     pub health: Health,
     pub failure: Option<Failure>,
+    /// Consecutive failed refreshes for this account, as the coordinator counts them.
+    ///
+    /// `0` means the last attempt or the last fetch succeeded. The count belongs to one
+    /// account and is cleared by that account's own success, never by another account's;
+    /// it is the same number that decides [`Health::Stale`] at
+    /// [`timing::FAILURE_STALE_THRESHOLD`].
+    pub failure_count: u32,
     pub fetched_at: Option<i64>,
     pub coverage_complete: bool,
 }
@@ -420,6 +461,7 @@ impl Coordinator {
                 AccountStatus {
                     health: timing::health(now, fetched_at, count),
                     failure,
+                    failure_count: count,
                     fetched_at,
                     coverage_complete,
                 },

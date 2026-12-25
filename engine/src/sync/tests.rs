@@ -785,3 +785,167 @@ fn shared_provider_ids_stay_account_scoped_through_restart_and_removal() {
         "a removed account leaves no record in the cache file"
     );
 }
+
+/// A failure is compared and copied into a view, so every class must be its own value.
+///
+/// The exact HTTP status and the rate-limit flag travel with the failure: a 429 and a
+/// 503 are different answers, and neither is the coarse "unavailable" class.
+#[test]
+fn every_failure_class_is_its_own_value() {
+    let classes = [
+        Failure::Offline,
+        Failure::Unavailable,
+        Failure::RateLimited,
+        Failure::InvalidResponse,
+        Failure::Pagination,
+        Failure::Conflict,
+        Failure::InvalidWindow,
+        Failure::Configuration,
+        Failure::Reconnect,
+        Failure::Storage,
+        Failure::Timeout,
+        Failure::Network,
+        Failure::Http {
+            status: 429,
+            rate_limited: true,
+        },
+        Failure::Http {
+            status: 403,
+            rate_limited: true,
+        },
+        Failure::Http {
+            status: 503,
+            rate_limited: false,
+        },
+    ];
+    for (index, failure) in classes.iter().enumerate() {
+        assert!(
+            !classes[..index].contains(failure),
+            "a failure class repeats: {failure:?}"
+        );
+    }
+    let failure = Failure::Http {
+        status: 429,
+        rate_limited: true,
+    };
+    let copied = failure;
+    assert_eq!(copied, failure, "a view holds a copy of the failure");
+}
+
+/// One account answers with a scripted failure; every other account succeeds.
+struct Scripted {
+    failed: &'static str,
+    failure: Failure,
+}
+
+impl Transport for Scripted {
+    fn get(&mut self, request: &Request) -> Result<String, Failure> {
+        if request.account == self.failed {
+            return Err(self.failure);
+        }
+        if request.url.path().ends_with("/calendarList") {
+            return Ok(
+                r#"{"items":[{"id":"primary","summary":"Primary","selected":true}]}"#.into(),
+            );
+        }
+        Ok(r#"{"items":[]}"#.into())
+    }
+}
+
+/// The app names how many attempts an account has failed in a row, and the number
+/// belongs to that account alone: another account's success cannot clear it.
+#[test]
+fn a_failed_account_exposes_its_consecutive_attempt_count_until_a_success() {
+    let prefs = Preferences::default();
+    let accounts = accounts();
+    let mut coordinator = Coordinator::default();
+
+    // A success records no failure and no attempts.
+    let job = coordinator
+        .request(&accounts[..1], &prefs, NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        coordinator
+            .finish(job.run(&mut Synthetic::default()), NOW)
+            .disposition,
+        Disposition::Applied
+    );
+    let status = &coordinator.view(NOW).accounts["one"];
+    assert_eq!(status.failure, None);
+    assert_eq!(status.failure_count, 0);
+    assert_eq!(status.fetched_at, Some(NOW));
+
+    // Each failed attempt raises the count, keeps the exact failure, and leaves the
+    // last successful fetch where it was.
+    let attempts = [
+        Failure::Http {
+            status: 503,
+            rate_limited: false,
+        },
+        Failure::Http {
+            status: 429,
+            rate_limited: true,
+        },
+        Failure::Timeout,
+        Failure::Network,
+        Failure::Offline,
+    ];
+    for (attempt, failure) in attempts.into_iter().enumerate() {
+        let now = NOW + 1 + attempt as i64;
+        let job = coordinator
+            .request(&accounts, &prefs, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coordinator
+                .finish(
+                    job.run(&mut Scripted {
+                        failed: "one",
+                        failure
+                    }),
+                    now
+                )
+                .disposition,
+            Disposition::Applied
+        );
+        let view = coordinator.view(now);
+        assert_eq!(view.accounts["one"].failure, Some(failure), "{failure:?}");
+        assert_eq!(view.accounts["one"].failure_count, attempt as u32 + 1);
+        assert_eq!(
+            view.accounts["one"].fetched_at,
+            Some(NOW),
+            "a failed attempt does not advance the last successful sync"
+        );
+        assert_eq!(
+            view.accounts["two"].failure_count, 0,
+            "another account's success leaves the failed account's attempt count alone"
+        );
+        assert_eq!(view.accounts["two"].failure, None);
+        assert_eq!(view.accounts["two"].fetched_at, Some(now));
+        assert!(view.degraded());
+    }
+    assert_eq!(
+        coordinator.view(NOW + 5).accounts["one"].health,
+        Health::Stale,
+        "the failure count feeds the health verdict it already had"
+    );
+
+    // One success clears both the failure and the count.
+    let now = NOW + 6;
+    let job = coordinator
+        .request(&accounts, &prefs, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        coordinator
+            .finish(job.run(&mut Synthetic::default()), now)
+            .disposition,
+        Disposition::Applied
+    );
+    let status = &coordinator.view(now).accounts["one"];
+    assert_eq!(status.failure, None);
+    assert_eq!(status.failure_count, 0);
+    assert_eq!(status.fetched_at, Some(now));
+    assert_eq!(status.health, Health::Fresh);
+}

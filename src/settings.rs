@@ -5,6 +5,8 @@
 mod alerts;
 mod calendars;
 mod controls;
+mod export;
+pub use export::install_diagnostic_export;
 mod general;
 mod menu_bar;
 
@@ -213,7 +215,7 @@ fn page(state: &State, t: &Tok) -> El {
         page = page.child(recovery(*t));
     }
     if let Some(status) = &state.warnings.status {
-        page = page.child(connect_warning(*t, status));
+        page = page.child(connect_warning(*t, sync_status(status)));
     }
     page.child(match state.pane {
         SettingsPane::Calendars => calendars::view(state, *t),
@@ -287,6 +289,21 @@ fn heading(state: &State, t: Tok) -> El {
 
 /// A connection problem, kept visible on every pane: it explains why no calendar can be
 /// fetched and which control starts a new sign-in.
+fn sync_status(message: &str) -> &str {
+    if crate::agenda::failed_accounts(message).is_some() {
+        return "Termine können veraltet sein. Prüfe unter „Kalender“ die betroffenen Konten.";
+    }
+    match message {
+        "A calendar refresh failed. Saved meetings are shown where available."
+        | "Calendar refresh is unavailable."
+        | "Calendar sync is not available in this build."
+        | "Some selected calendars could not be refreshed." => {
+            "Termine können veraltet sein. Prüfe unter „Kalender“ den Hinweis beim betroffenen Konto."
+        }
+        _ => crate::agenda::german_status(message),
+    }
+}
+
 fn connect_warning(t: Tok, message: &str) -> El {
     col()
         .key("connect-warning")
@@ -1985,6 +2002,49 @@ mod tests {
         );
         assert!(rt.state.google_clients()[1].attempt.is_none());
         assert_eq!(rt.state.google_clients()[0], clients[0]);
+    }
+
+    #[test]
+    fn sync_warning_is_actionable_in_german_instead_of_the_generic_failure() {
+        assert!(sync_status("2 calendar accounts could not be refreshed. Saved meetings are shown where available.").contains("Konten"));
+        let mut state = State::default();
+        let english = "A calendar refresh failed. Saved meetings are shown where available.";
+        state.warnings.status = Some(english.into());
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        let message = text_of(&rt, "message").unwrap();
+        assert!(!message.contains(english));
+        assert!(
+            message.contains("Konto") && message.contains("Kalender"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_general_pane_offers_anonymous_export_without_opening_a_picker_on_render() {
+        let state = State {
+            pane: SettingsPane::General,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(state, runtime_view, size::SETTINGS, Env::new(true, 1.0));
+        rt.frame(0.);
+        let [x, y, w, h] = rect_of(&rt, "export-diagnostics");
+        assert!(x >= 248. && x + w <= 760.5 && y >= 92. && y + h <= 528.);
+        assert!(rt.file_dialog().is_none());
+        assert!(rt.state.effects.is_empty());
+        press(&mut rt, "export-diagnostics");
+        assert!(
+            rt.file_dialog().is_none(),
+            "a demo cannot open a native picker"
+        );
+        assert!(rt.state.effects.is_empty());
+        assert!(
+            rt.state
+                .edit
+                .diagnostic_export_status
+                .as_deref()
+                .is_some_and(|s| s.contains("Demomodus"))
+        );
     }
 
     #[test]

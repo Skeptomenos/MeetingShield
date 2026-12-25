@@ -48,7 +48,7 @@ fn desktop_object<'de, D: Deserializer<'de>>(d: D) -> Result<Desktop, D::Error> 
     d.deserialize_map(Object)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     let Some(stem) = id.strip_suffix(".apps.googleusercontent.com") else {
         return false;
     };
@@ -60,6 +60,12 @@ fn valid_id(id: &str) -> bool {
         && project.bytes().all(|b| b.is_ascii_digit())
         && !suffix.is_empty()
         && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub(super) fn valid_secret(secret: &str) -> bool {
+    !secret.is_empty()
+        && secret.len() <= http::MAX_CREDENTIAL
+        && secret.bytes().all(|b| b.is_ascii_graphic())
 }
 
 impl Desktop {
@@ -109,9 +115,7 @@ pub fn import_desktop_json(bytes: &[u8]) -> Result<Config, Error> {
     let Export::Installed(client) =
         serde_json::from_slice(bytes).map_err(|_| Error::Configuration)?;
     if !valid_id(&client.client_id)
-        || client.client_secret.is_empty()
-        || client.client_secret.len() > http::MAX_CREDENTIAL
-        || !client.client_secret.bytes().all(|b| b.is_ascii_graphic())
+        || !valid_secret(&client.client_secret)
         || !client.valid_metadata()
     {
         return Err(Error::Configuration);

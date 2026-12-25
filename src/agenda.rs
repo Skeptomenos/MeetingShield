@@ -18,6 +18,11 @@ mod calendar;
 mod coverage;
 mod status;
 use coverage::Coverage;
+/// The agenda's German copy for producer warnings, for other surfaces that show the same text.
+///
+/// The status panel reads this name too, so one table serves every surface and Settings never
+/// keeps a second one.
+pub(crate) use status::{failed_accounts, german as german_status};
 pub const PREFERRED_WIDTH: f32 = crate::state::size::AGENDA.0;
 
 /// Exact port of `MenuContentView.preferredHeight(eventCount:...)`.
@@ -1083,18 +1088,15 @@ mod tests {
         rt.frame(0.0);
         crate::testkit::press(&mut rt, "health-toggle");
         assert!(rt.state.health_expanded);
-        assert!(rt.find("health-copy").is_some());
-
-        crate::testkit::press(&mut rt, "health-copy");
-        assert!(
-            rt.state
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::CopyToClipboard(_)))
-        );
-
         crate::testkit::press(&mut rt, "health-refresh");
         assert!(rt.state.effects.contains(&Effect::Refresh));
+        rt.state.effects.clear();
+        crate::testkit::press(&mut rt, "health-diagnostics");
+        assert_eq!(
+            rt.state.effects,
+            vec![Effect::Show(crate::state::Surface::Settings)]
+        );
+        assert_eq!(rt.state.pane, crate::state::SettingsPane::General);
     }
 
     #[test]

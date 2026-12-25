@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use chrono::{DateTime, Datelike, Local, LocalResult, NaiveTime, TimeZone};
 use meeting_shield::native::login;
 use meeting_shield::native::tray::{self, MenuBarLabel, TrayEvent};
-use meeting_shield::state::{State, Surface};
+use meeting_shield::state::State;
 use rune::{AppHandle, Tray, TrayItem, TraySpec};
 
 thread_local! {
@@ -126,13 +126,12 @@ pub fn intent(event: &TrayEvent) -> Option<Intent> {
     }
 }
 
-/// Creates the status item. Called once, from `App::on_ready`, on the main thread.
+/// Creates the status item once, on the main thread's first presentation turn.
 ///
-/// A tray that cannot be created is reported and never fatal: the app still protects the person
-/// through its alerts, and the window can still be opened on the next launch.
-pub fn install(app: AppHandle<State>) {
+/// Return whether the menu bar is reachable so the host can recover via Settings.
+pub fn install(app: AppHandle<State>) -> bool {
     if TRAY.with(|slot| slot.borrow().is_some()) {
-        return;
+        return true;
     }
     let login_item = login::state();
     let day = icon_day(Local::now());
@@ -144,8 +143,12 @@ pub fn install(app: AppHandle<State>) {
         Ok(handle) => {
             TRAY.with(|slot| *slot.borrow_mut() = Some(handle));
             ICON.with(|slot| slot.set(IconCache { day: Some(day) }));
+            true
         }
-        Err(error) => eprintln!("meeting-shield: no menu bar item: {error}"),
+        Err(error) => {
+            eprintln!("meeting-shield: no menu bar item: {error}");
+            false
+        }
     }
 }
 
@@ -261,14 +264,10 @@ fn route(app: &AppHandle<State>, event: &TrayEvent) {
     match intent(event) {
         Some(Intent::ShowAgenda) => {
             meeting_shield::production::refresh_permission();
-            app.update(|state, _| state.surface = Surface::Agenda);
+            app.update(|state, _| super::window::show_agenda(state));
             super::popover::open(app);
         }
-        Some(Intent::ShowSettings) => {
-            super::popover::close();
-            app.update(|state, _| state.surface = Surface::Settings);
-            app.open();
-        }
+        Some(Intent::ShowSettings) => super::request_settings(app),
         Some(Intent::ToggleLoginItem) => toggle_login_item(app),
         Some(Intent::Restart) => app.relaunch(),
         Some(Intent::Quit) => app.quit(),

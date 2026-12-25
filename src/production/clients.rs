@@ -32,11 +32,14 @@
 //! that was decoded before a removal cannot resurrect the removed client.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+mod secrets;
 
 use shield_engine::sync::Account as Identity;
 
 use super::{accounts, lifecycle, sync};
-use crate::google::{ClientOwners, Config, Error};
+use crate::google::{ClientOwners, ClientSecrets, Config, Error};
 use crate::state::{Account, Action, ClientCommand, GoogleClient, State};
 
 /// Builds one client's account worker and calendar runtime.
@@ -62,7 +65,8 @@ const ACCOUNT_OWNED: &str = "Dieses Google-Konto gehört bereits zu einem andere
 const CONFLICT: &str =
     "Ein anderer Client nutzt diese Google-Anmeldung bereits. Es wurde nichts geändert.";
 const ACCOUNT_UNBOUND: &str = "Dieses Konto gehört nicht zu diesem Client.";
-const CONFIGURATION: &str = "Für diesen Client fehlt die Zugangsdatei. Importiere sie erneut.";
+const CONFIGURATION: &str =
+    "Prüfe die Client-ID und das Client-Secret. Importiere die JSON-Datei erneut.";
 const STORAGE: &str = "Der Anmeldespeicher ist nicht verfügbar. Prüfe den Schlüsselbund.";
 const TIMEOUT: &str = "Die Anmeldung hat zu lange gedauert. Versuche es erneut.";
 const OFFLINE: &str = "Google ist gerade nicht erreichbar. Versuche es später erneut.";
@@ -70,13 +74,13 @@ const RECONNECT: &str = "Verbinde das betroffene Google-Konto erneut.";
 const GENERIC: &str = "Google konnte die Anfrage nicht abschließen. Versuche es erneut.";
 const INVENTORY_FAILED: &str = "Die Konten dieses Clients konnten nicht gelesen werden.";
 const REMOVE_FAILED: &str = "Das Konto konnte nicht entfernt werden.";
-const IMPORT_APPLIED: &str =
-    "Client übernommen. Wähle die Datei nach einem Neustart erneut, um das Secret zu nutzen.";
+const IMPORT_APPLIED: &str = "Client übernommen. Zugangsdaten im Schlüsselbund gespeichert.";
 const IMPORT_FAILED: &str =
     "Die Datei konnte nicht übernommen werden. Deine Clients bleiben unverändert.";
 
 /// What one client runtime owns.
 struct Client {
+    missing_secret: bool,
     /// The row instance this runtime was built for.
     instance: u64,
     /// The client's own provider worker.
@@ -120,6 +124,8 @@ pub(super) struct Outlook {
 pub(crate) struct Runtime {
     /// Builds one client's workers. `None` is the legacy single-provider harness.
     pub(super) factory: Option<Factory>,
+    pub(super) secrets: Option<Arc<dyn ClientSecrets>>,
+    keychain: secrets::Pending,
     /// The shared registry that gives one Google identity exactly one owner.
     owners: ClientOwners,
     /// Runtimes by exact public client ID, in saved order.
@@ -136,6 +142,8 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             factory: None,
+            secrets: None,
+            keychain: secrets::Pending::default(),
             owners: ClientOwners::default(),
             clients: BTreeMap::new(),
             build_retries: BTreeMap::new(),
@@ -168,6 +176,7 @@ impl Runtime {
 
     /// Registers the host wake for every account and calendar worker.
     pub(super) fn set_wake(&mut self, wake: sync::Wake) {
+        *self.keychain.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
         self.wake = Some(wake.clone());
         self.sync.set_wake(wake.clone());
         for client in self.clients.values_mut() {
@@ -185,6 +194,10 @@ impl Runtime {
             return;
         }
         let mut imports = BTreeMap::new();
+        self.keychain.saved = state.settings.google_client_ids.iter().cloned().collect();
+        if !state.warnings.persistence {
+            self.settings_saved(state);
+        }
         self.reconcile(state, &mut imports);
     }
 
@@ -203,6 +216,8 @@ impl Runtime {
             .values()
             .filter_map(|client| client.retry_at)
             .chain(self.build_retries.values().copied())
+            .chain(self.keychain.removals.values().copied())
+            .chain(self.keychain.retry_save)
             .min();
         match (self.sync.next_refresh_at(), retry) {
             (Some(fetch), Some(retry)) => Some(fetch.min(retry)),
@@ -250,7 +265,12 @@ impl Runtime {
             return false;
         }
         let now = state.now.timestamp();
-        let mut repaint = self.reconcile(state, imports);
+        let refused = self.secrets.is_some() && !writes_allowed && !imports.is_empty();
+        if refused {
+            imports.clear();
+            state.warnings.oauth_import = Some(IMPORT_FAILED.into());
+        }
+        let mut repaint = self.reconcile(state, imports) || refused;
         repaint |= self.drain_commands(state);
         repaint |= self.settle(state, now);
         repaint |= self.retry(state, now);
@@ -278,7 +298,16 @@ impl Runtime {
         // Every explicit binding is claimed before any worker starts, so a provider can
         // never observe an unowned identity that the person already bound.
         self.seed(state);
-        let mut repaint = false;
+        // Check before consuming completions: a second file may have targeted the
+        // old instance on the very turn the first write replaces it.
+        let before = imports.len();
+        imports.retain(|id, _| !self.keychain.saving(id));
+        let overlap = imports.len() != before;
+        let mut repaint = self.poll_secrets(state) || overlap;
+        if overlap {
+            state.warnings.oauth_import =
+                Some("Ein Import läuft bereits. Wähle die zweite Datei danach erneut aus.".into());
+        }
 
         // A client that left the saved list is retired, not rebuilt. Its pending import is
         // dropped with it, so a decoded file can never resurrect a removed client.
@@ -295,6 +324,10 @@ impl Runtime {
         let decoded = std::mem::take(imports);
         for (id, config) in decoded {
             repaint = true;
+            if self.secret_pending(state, &id) {
+                imports.insert(id, config);
+                continue;
+            }
             if let Err(config) = self.apply_import(state, &id, config) {
                 imports.insert(id, config);
             }
@@ -310,6 +343,9 @@ impl Runtime {
                 .any(|row| row.instance == *instance)
         });
         for id in state.settings.google_client_ids.clone() {
+            if self.secret_pending(state, &id) {
+                continue;
+            }
             let Some(instance) = state.google_client_mut(&id).map(|row| row.instance) else {
                 continue;
             };
@@ -333,18 +369,11 @@ impl Runtime {
             if self.draining(&id) {
                 continue;
             }
-            match self.build(state, lifecycle::persisted(&id)) {
-                Ok(built) => self.adopt(state, &id, built),
-                Err(error) => {
-                    self.build_retries.insert(
-                        instance,
-                        state.now.timestamp().saturating_add(RETRY_SECONDS),
-                    );
-                    Self::row(state, &id, |row| {
-                        row.ready = false;
-                        row.status = Some(message(error).to_owned());
-                    });
-                }
+            self.build_retries.remove(&instance);
+            if let Some(store) = self.secrets.clone() {
+                self.load_secret(state, &id, instance, store);
+            } else {
+                self.restore(state, &id, instance, Ok(None));
             }
             repaint = true;
         }
@@ -382,6 +411,7 @@ impl Runtime {
         self.clients.insert(
             id.to_owned(),
             Client {
+                missing_secret: false,
                 instance,
                 accounts,
                 calendar: Some(calendar),
@@ -447,28 +477,8 @@ impl Runtime {
         if state.preview.is_alert() {
             return Err(config);
         }
-        if !state
-            .settings
-            .google_client_ids
-            .iter()
-            .any(|candidate| candidate == id)
-        {
-            // A new client: the file is its first configuration. Adding the client is the
-            // state layer's decision, so it is dispatched rather than written here.
-            state.dispatch(Action::AddGoogleClient(id.to_owned()));
-            if state.google_client_mut(id).is_none() {
-                state.warnings.oauth_import = Some(IMPORT_FAILED.to_owned());
-                return Ok(());
-            }
-            match self.build(state, config) {
-                Ok(built) => {
-                    self.adopt(state, id, built);
-                    state.warnings.oauth_import = Some(IMPORT_APPLIED.to_owned());
-                }
-                Err(error) => {
-                    state.warnings.oauth_import = Some(message(error).to_owned());
-                }
-            }
+        if config.client_id() != id || (self.secrets.is_some() && !config.has_secret()) {
+            state.warnings.oauth_import = Some(IMPORT_FAILED.into());
             return Ok(());
         }
 
@@ -476,13 +486,50 @@ impl Runtime {
             return Err(config);
         }
         // Build before replacing anything: a refused file leaves the working client alone.
-        let built = match self.build(state, config) {
+        let built = match self.build(state, config.clone()) {
             Ok(built) => built,
             Err(error) => {
                 state.warnings.oauth_import = Some(message(error).to_owned());
                 return Ok(());
             }
         };
+        if let Some(store) = self.secrets.clone() {
+            self.save_secret(state, id, config, built, store);
+        } else {
+            self.install_import(state, id, built);
+        }
+        Ok(())
+    }
+
+    fn install_import(
+        &mut self,
+        state: &mut State,
+        id: &str,
+        built: (accounts::Runtime, sync::Runtime),
+    ) {
+        if !state
+            .settings
+            .google_client_ids
+            .iter()
+            .any(|saved| saved == id)
+        {
+            state.dispatch(Action::AddGoogleClient(id.to_owned()));
+            if state.google_client_mut(id).is_none() {
+                state.warnings.oauth_import = Some(IMPORT_FAILED.into());
+                return;
+            }
+        } else {
+            state.replace_google_client(id);
+        }
+        self.activate_import(state, id, built);
+    }
+
+    fn activate_import(
+        &mut self,
+        state: &mut State,
+        id: &str,
+        built: (accounts::Runtime, sync::Runtime),
+    ) {
         let attached = self
             .clients
             .remove(id)
@@ -493,12 +540,15 @@ impl Runtime {
             // after the reimport still shows them.
             self.sync.detach(id);
         }
-        // The public ID is unchanged; only the session configuration behind it is new, so
-        // every control rendered against the old instance must stop working.
-        state.replace_google_client(id);
         self.adopt(state, id, built);
-        state.warnings.oauth_import = Some(IMPORT_APPLIED.to_owned());
-        Ok(())
+        state.warnings.oauth_import = Some(
+            if self.secrets.is_some() {
+                IMPORT_APPLIED
+            } else {
+                "Client übernommen."
+            }
+            .into(),
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -701,6 +751,9 @@ impl Runtime {
             accounts::Completion::Recovered(result) => match result {
                 Ok(identities) => self.recovered(state, id, identities),
                 Err(error) => {
+                    state
+                        .diagnostics
+                        .step(crate::diagnostics::Step::ClientRecovery, Some(error));
                     Self::status(state, id, message(error));
                     if let Some(client) = self.clients.get_mut(id) {
                         client.retry_at =
@@ -752,6 +805,10 @@ impl Runtime {
                 .account_client_id(&identity.id)
                 .is_some_and(|owner| owner != id)
         }) {
+            state.diagnostics.step(
+                crate::diagnostics::Step::ClientRecovery,
+                Some(Error::Conflict),
+            );
             Self::status(state, id, CONFLICT);
             if let Some(client) = self.clients.get_mut(id) {
                 client.retry_at = (!client.recovered)
@@ -759,6 +816,9 @@ impl Runtime {
             }
             return false;
         }
+        state
+            .diagnostics
+            .step(crate::diagnostics::Step::ClientRecovery, None);
         // An identity with no binding is not the same as a conflict: missing evidence is
         // never permission to assign, so it is left out and its row is preserved as it is.
         let rows: Vec<Account> = identities
@@ -766,7 +826,12 @@ impl Runtime {
             .filter(|identity| state.account_client_id(&identity.id) == Some(id))
             .filter_map(|identity| lifecycle::account(state, identity).ok())
             .collect();
-        Self::status(state, id, "");
+        let hint = if self.clients.get(id).is_some_and(|c| c.missing_secret) {
+            "Das Client-Secret fehlt. Importiere die JSON-Datei erneut."
+        } else {
+            ""
+        };
+        Self::status(state, id, hint);
         let changed = self
             .clients
             .get(id)
@@ -794,18 +859,26 @@ impl Runtime {
             row.attempt = None;
         });
         state.connect_finished();
+        use crate::diagnostics::Step::Authentication;
         let identity = match result {
             Ok(identity) if expected.as_deref().is_none_or(|want| want == identity.id) => identity,
             Ok(_) => {
+                state
+                    .diagnostics
+                    .step(Authentication, Some(Error::AccountMismatch));
                 Self::status(state, id, MISMATCH);
                 return false;
             }
             Err(error) => {
+                state.diagnostics.step(Authentication, Some(error));
                 Self::status(state, id, message(error));
                 return false;
             }
         };
         let Ok(account) = lifecycle::account(state, identity) else {
+            state
+                .diagnostics
+                .step(Authentication, Some(Error::InvalidResponse));
             Self::status(state, id, GENERIC);
             return false;
         };
@@ -813,11 +886,17 @@ impl Runtime {
         // transfers it and never copies its credentials.
         let owner = state.account_client_id(&account.id).map(str::to_owned);
         if owner.as_deref().is_some_and(|owner| owner != id) {
+            state
+                .diagnostics
+                .step(Authentication, Some(Error::Conflict));
             Self::status(state, id, ACCOUNT_OWNED);
             return false;
         }
         let bound = owner.is_some();
         if !self.owners.claim(&account.id, id) {
+            state
+                .diagnostics
+                .step(Authentication, Some(Error::Conflict));
             Self::status(state, id, ACCOUNT_OWNED);
             return false;
         }
@@ -830,6 +909,7 @@ impl Runtime {
             None => client.inventory.push(account.clone()),
         }
         if bound {
+            state.diagnostics.step(Authentication, None);
             // The identity did not change, so the recorded fetch inputs did not either: only a
             // request that ignores the generation fetches its meetings again. Exactly this
             // client is asked; a peer keeps its own fetch.
@@ -840,6 +920,7 @@ impl Runtime {
         // can the state layer validate the binding it is asked to save.
         self.publish(state);
         if state.bind_account_client(&account.id, id) {
+            state.diagnostics.step(Authentication, None);
             self.sync.request_client(id, state);
             return true;
         }
@@ -847,6 +928,9 @@ impl Runtime {
             client.inventory.retain(|row| row.id != account.id);
         }
         self.publish(state);
+        state
+            .diagnostics
+            .step(Authentication, Some(Error::Conflict));
         Self::status(state, id, ACCOUNT_OWNED);
         false
     }

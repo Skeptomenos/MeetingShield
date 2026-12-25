@@ -17,7 +17,7 @@
 use std::time::Duration;
 
 use chrono::Local;
-use meeting_shield::state::{State, Surface};
+use meeting_shield::state::{Action, State, Surface};
 
 /// What the host believes is on screen right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,51 @@ impl Shown {
             compact: false,
             strip: false,
         }
+    }
+}
+
+// Native navigation bypasses the sheet's own close button. Leave preview
+// through the reducer before routing, or it will reject every other action.
+fn close_preview(state: &mut State) {
+    if state.preview.is_alert() {
+        state.dispatch(Action::ClosePreview);
+    }
+}
+
+pub(super) fn show_agenda(state: &mut State) {
+    close_preview(state);
+    state.surface = Surface::Agenda;
+}
+
+pub(super) fn close_primary(state: &mut State) {
+    close_preview(state);
+    if matches!(state.surface, Surface::Settings | Surface::Migration) {
+        state.surface = Surface::Agenda;
+    }
+}
+
+/// Coalesce requests while the shield, join strip or browser recovery owns
+/// attention. A second reopen still needs focus when Settings is already up.
+#[derive(Default)]
+pub(super) struct SettingsRequest(bool);
+
+impl SettingsRequest {
+    pub fn startup(&mut self, tray_available: bool) {
+        self.0 |= !tray_available;
+    }
+
+    pub fn request(&mut self) {
+        self.0 = true;
+    }
+
+    pub fn apply(&mut self, state: &mut State, shown: Shown) -> bool {
+        if !self.0 || shown.alert || shown.strip || state.browser_failure().is_some() {
+            return false;
+        }
+        self.0 = false;
+        close_preview(state);
+        state.surface = Surface::Settings;
+        true
     }
 }
 
@@ -193,6 +238,94 @@ mod tests {
         state.events.clear();
         state.refresh();
         state
+    }
+
+    #[test]
+    fn leaving_preview_via_native_close_tray_or_reopen_restores_actions() {
+        for route in ["close", "tray", "reopen"] {
+            let mut state = quiet_state();
+            state.surface = Surface::Settings;
+            state.dispatch(Action::PreviewAlert);
+            state.take_effects();
+            assert!(state.preview.is_alert());
+            let mut request = SettingsRequest::default();
+            if route != "reopen" {
+                if route == "close" {
+                    close_primary(&mut state);
+                } else {
+                    show_agenda(&mut state);
+                }
+                assert_eq!(state.surface, Surface::Agenda);
+                assert_eq!(state.last_action(), Some(&Action::ClosePreview), "{route}");
+                let expanded = state.month.expanded;
+                state.dispatch(Action::ToggleMonth);
+                assert_ne!(state.month.expanded, expanded);
+            }
+            request.request();
+            let shown = desired(&state, false, false);
+            assert!(request.apply(&mut state, shown));
+            assert_eq!(state.surface, Surface::Settings);
+            assert!(!state.preview.is_alert(), "{route}");
+            assert!(state.take_effects().is_empty());
+            state.dispatch(Action::CloseSettings);
+            assert_eq!(state.surface, Surface::Agenda);
+        }
+    }
+
+    #[test]
+    fn closing_primary_during_a_real_alert_keeps_its_selection_and_effects() {
+        let mut state = alert_state();
+        state.surface = Surface::Alert;
+        let due = state.derived.due.clone();
+        let selected = state.alert.selected;
+        let effects = state.effects.clone();
+        close_primary(&mut state);
+        assert_eq!(state.surface, Surface::Alert);
+        assert_eq!(state.derived.due, due);
+        assert_eq!(state.alert.selected, selected);
+        assert_eq!(state.effects, effects);
+        assert!(desired(&state, false, true).alert);
+    }
+
+    #[test]
+    fn login_is_quiet_but_tray_failure_and_each_reopen_request_focus() {
+        let mut state = quiet_state();
+        let mut request = SettingsRequest::default();
+        request.startup(true);
+        assert!(!request.apply(&mut state, Shown::nothing()));
+        assert_eq!(state.surface, Surface::Agenda);
+        request.startup(false);
+        assert!(request.apply(&mut state, Shown::nothing()));
+        assert_eq!(state.surface, Surface::Settings);
+        let shown = desired(&state, false, false);
+        assert!(!request.apply(&mut state, shown));
+        request.request();
+        assert!(request.apply(&mut state, shown));
+        assert!(!request.apply(&mut state, shown));
+        state.surface = Surface::Agenda;
+        request.request();
+        assert!(request.apply(&mut state, Shown::nothing()));
+        assert_eq!(state.surface, Surface::Settings);
+    }
+
+    #[test]
+    fn reopen_waits_for_shield_and_strip_without_dismissing_either() {
+        let mut state = alert_state();
+        state.surface = Surface::Alert;
+        let due = state.derived.due.clone();
+        let mut request = SettingsRequest::default();
+        request.request();
+        let shown = desired(&state, false, true);
+        assert!(!request.apply(&mut state, shown));
+        assert_eq!(state.surface, Surface::Alert);
+        assert_eq!(state.derived.due, due);
+        let mut state = quiet_state();
+        state.show_fallback(demo::fallback());
+        let shown = desired(&state, false, false);
+        assert!(shown.strip);
+        assert!(!request.apply(&mut state, shown));
+        assert_eq!(state.fallbacks.len(), 1);
+        assert!(request.apply(&mut quiet_state(), Shown::nothing()));
     }
 
     #[test]

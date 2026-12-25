@@ -66,6 +66,7 @@ fn base_state(now: chrono::DateTime<Local>) -> State {
             today: now.date_naive(),
         },
         health: health(),
+        diagnostics: Default::default(),
         warnings: crate::state::Warnings {
             agenda_coverage: crate::state::AgendaCoverage::Complete,
             ..Default::default()

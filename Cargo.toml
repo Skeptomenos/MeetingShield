@@ -29,6 +29,7 @@ url = "2"
 sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+oslog = { version = "0.2", default-features = false }
 security-framework = "3"
 
 # Integration tests live outside `tests/`, which is the Swift suite's directory on this

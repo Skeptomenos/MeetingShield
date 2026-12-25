@@ -34,7 +34,7 @@
 //! as they like, as long as what reaches [`State`], the store and the cache is what is
 //! asserted here. Nothing here reaches a live service.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -45,7 +45,7 @@ use shield_engine::sync::{
     Account as EngineAccount, Failure as SyncFailure, Request, SyncCache, Transport,
 };
 
-use crate::google::{Cancel, ClientOwners, Config, Error, Provider};
+use crate::google::{Cancel, ClientOwners, ClientSecrets, Config, Error, Provider};
 use crate::production::{Session, accounts, sync};
 use crate::state::{Account, Action, Calendar, State};
 
@@ -317,6 +317,18 @@ impl FakeClient {
         self.calls.contains("accounts")
     }
 
+    /// How many inventory reads this client's provider was asked for.
+    ///
+    /// A candidate provider that was built but never adopted never reaches here, so the count
+    /// proves whether a refused client ever started working.
+    fn inventory_reads(&self) -> usize {
+        self.calls
+            .events()
+            .iter()
+            .filter(|line| line.as_str() == "accounts")
+            .count()
+    }
+
     /// A transport for this client, bound to the accounts it owns.
     fn transport(&self) -> ClientTransport {
         ClientTransport {
@@ -524,6 +536,11 @@ struct FakeClients {
     /// Build each client's calendar with its provider, so a lapsed sign-in can be reported.
     wire_provider: Arc<StdMutex<bool>>,
     path: Arc<StdMutex<Option<PathBuf>>>,
+    /// What [`Config::has_secret`] said on every build, per client, in build order.
+    ///
+    /// The value itself is never read: the contract has no accessor for it, so presence is the
+    /// only thing a test may observe.
+    secret_seen: Arc<StdMutex<BTreeMap<String, Vec<bool>>>>,
 }
 
 /// The factory the session carries: the one injection point these tests use.
@@ -568,6 +585,16 @@ impl FakeClients {
             .count()
     }
 
+    /// The `has_secret()` of every configuration `id`'s runtime was built from, in order.
+    fn secret_builds(&self, id: &str) -> Vec<bool> {
+        lock(&self.secret_seen).get(id).cloned().unwrap_or_default()
+    }
+
+    /// The last `has_secret()` this client was built with, or `None` if it never was.
+    fn last_secret(&self, id: &str) -> Option<bool> {
+        self.secret_builds(id).last().copied()
+    }
+
     /// Whether `id` was built as the exclusive original store owner.
     fn is_legacy(&self, id: &str) -> Option<bool> {
         lock(&self.legacy).get(id).copied()
@@ -602,6 +629,10 @@ impl FakeClients {
             let id = config.client_id().to_owned();
             me.built.record(format!("build {id} legacy={legacy}"));
             lock(&me.legacy).insert(id.clone(), legacy);
+            lock(&me.secret_seen)
+                .entry(id.clone())
+                .or_default()
+                .push(config.has_secret());
             let path = lock(&me.path).clone().ok_or(Error::Storage)?;
             let client = me.client(&id);
             // The shared cache and its path, exactly as the live factory builds one runtime
@@ -630,6 +661,184 @@ impl FakeClients {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The synthetic secret vault
+// ---------------------------------------------------------------------------------------------
+
+/// Markers that stand in for a desktop client secret. They are synthetic strings only: no test
+/// reads, writes, compares or prints a production secret.
+const SECRET_A: &str = "synthetic-secret-marker-a";
+const SECRET_B: &str = "synthetic-secret-marker-b";
+const SECRET_A_ROTATED: &str = "synthetic-secret-marker-a-rotated";
+
+/// A vault that keeps one client secret per public id, in memory, where the Keychain would.
+///
+/// It records every call, can be told to fail a load, a save or a removal, and can check the
+/// saved settings file at the moment a secret is removed. `Config` exposes presence only, and
+/// no test may hold a raw value, so every assertion here is about whether a secret exists and
+/// which client it belongs to.
+#[derive(Clone, Default)]
+struct FakeVault {
+    entries: Arc<StdMutex<BTreeMap<String, Config>>>,
+    calls: Recorder,
+    failing_loads: Arc<StdMutex<BTreeSet<String>>>,
+    failing_saves: Arc<StdMutex<BTreeSet<String>>>,
+    failing_deletes: Arc<StdMutex<BTreeSet<String>>>,
+    /// The settings store, so a removal can prove the saved list changed first.
+    store: Arc<StdMutex<Option<crate::storage::Store>>>,
+    /// One entry per removal attempt: the client, and whether the saved list still named it.
+    ordering: Arc<StdMutex<Vec<(String, bool)>>>,
+}
+
+impl FakeVault {
+    /// Stores one client's secret, exactly as an earlier session would have left it.
+    fn seed(&self, id: &str, secret: Option<&str>) {
+        lock(&self.entries).insert(
+            id.to_owned(),
+            Config::new(id.to_owned(), secret.map(str::to_owned)),
+        );
+    }
+
+    /// Whether this id has an entry at all.
+    fn holds(&self, id: &str) -> bool {
+        lock(&self.entries).contains_key(id)
+    }
+
+    /// Whether the stored configuration for this id carries a secret.
+    fn has_secret(&self, id: &str) -> Option<bool> {
+        lock(&self.entries).get(id).map(Config::has_secret)
+    }
+
+    /// Every id the vault holds, in order.
+    fn ids(&self) -> Vec<String> {
+        lock(&self.entries).keys().cloned().collect()
+    }
+
+    /// The load for this id fails with [`Error::Storage`] until [`FakeVault::allow_load`].
+    fn fail_load(&self, id: &str) {
+        lock(&self.failing_loads).insert(id.to_owned());
+    }
+
+    fn allow_load(&self, id: &str) {
+        lock(&self.failing_loads).remove(id);
+    }
+
+    /// The save for this id fails with [`Error::Storage`] until [`FakeVault::allow_save`].
+    fn fail_save(&self, id: &str) {
+        lock(&self.failing_saves).insert(id.to_owned());
+    }
+
+    fn allow_save(&self, id: &str) {
+        lock(&self.failing_saves).remove(id);
+    }
+
+    /// Binds the settings store, so an ordering check can read what is on disk.
+    fn watch(&self, store: crate::storage::Store) {
+        *lock(&self.store) = Some(store);
+    }
+
+    /// Every `load <id>` line.
+    fn loads(&self) -> Vec<String> {
+        self.lines("load ")
+    }
+
+    /// Every `save <id> secret=<bool>` line.
+    fn saves(&self) -> Vec<String> {
+        self.lines("save ")
+    }
+
+    /// Every `remove <id>` line.
+    fn removes(&self) -> Vec<String> {
+        self.lines("remove ")
+    }
+
+    fn lines(&self, prefix: &str) -> Vec<String> {
+        self.calls
+            .events()
+            .into_iter()
+            .filter(|line| line.starts_with(prefix))
+            .collect()
+    }
+
+    /// One entry per removal attempt: the client, and whether the saved list still named it.
+    fn saved_list_at_removal(&self) -> Vec<(String, bool)> {
+        lock(&self.ordering).clone()
+    }
+}
+
+impl ClientSecrets for FakeVault {
+    fn load(&self, id: &str) -> Result<Option<Config>, Error> {
+        self.calls.record(format!("load {id}"));
+        if lock(&self.failing_loads).contains(id) {
+            return Err(Error::Storage);
+        }
+        Ok(lock(&self.entries).get(id).cloned())
+    }
+
+    fn save(&self, config: &Config) -> Result<(), Error> {
+        let id = config.client_id().to_owned();
+        self.calls
+            .record(format!("save {id} secret={}", config.has_secret()));
+        if lock(&self.failing_saves).contains(&id) {
+            return Err(Error::Storage);
+        }
+        lock(&self.entries).insert(id, config.clone());
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), Error> {
+        self.calls.record(format!("remove {id}"));
+        if lock(&self.failing_deletes).contains(id) {
+            return Err(Error::Storage);
+        }
+        // The saved list must already be without this client: a crash between the two would
+        // otherwise leave a saved client that has no secret to start with.
+        if let Some(store) = lock(&self.store).clone() {
+            let mut saved = State::default();
+            let listed = store.load(&mut saved).map_or(true, |()| {
+                saved
+                    .settings
+                    .google_client_ids
+                    .iter()
+                    .any(|known| known == id)
+            });
+            lock(&self.ordering).push((id.to_owned(), listed));
+        }
+        lock(&self.entries).remove(id);
+        Ok(())
+    }
+}
+
+/// True when a line the person can see names no client and carries no synthetic secret.
+///
+/// The row's feedback is client-local by contract: it may not leak an id or a secret.
+fn safe(text: &str) -> bool {
+    ![SECRET_A, SECRET_B, SECRET_A_ROTATED, CLIENT_A, CLIENT_B]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// Asserts that no synthetic secret reached anything the state can print.
+fn no_secret_in_state(state: &State) {
+    let rendered = format!("{state:?}");
+    for marker in [SECRET_A, SECRET_B, SECRET_A_ROTATED] {
+        assert!(
+            !rendered.contains(marker),
+            "a client secret reached the state: {marker}"
+        );
+    }
+}
+
+/// The saved client list, read back through the real store.
+fn saved_list(f: &Fixture) -> Vec<String> {
+    let mut saved = State::default();
+    f.root
+        .store()
+        .load(&mut saved)
+        .expect("the saved settings decode");
+    saved.settings.google_client_ids
+}
+
+// ---------------------------------------------------------------------------------------------
 // The fixture
 // ---------------------------------------------------------------------------------------------
 
@@ -639,6 +848,8 @@ struct Fixture {
     session: Session,
     state: State,
     fake: FakeClients,
+    /// The injected secret vault. `None` is the legacy session that never asks for one.
+    vault: Option<FakeVault>,
     /// The wake the runtimes call after queuing a result.
     woken: Receiver<()>,
     browser: Recorder,
@@ -653,12 +864,26 @@ impl Fixture {
 
     /// Starts over `seed`, letting `prepare` script the synthetic clients before launch.
     fn start_with(label: &str, seed: State, prepare: impl FnOnce(&FakeClients)) -> Self {
+        Self::start_with_vault(label, seed, None, prepare)
+    }
+
+    /// Starts over `seed` with a secret vault the session may read and write.
+    fn start_with_vault(
+        label: &str,
+        seed: State,
+        vault: Option<FakeVault>,
+        prepare: impl FnOnce(&FakeClients),
+    ) -> Self {
         let root = TempRoot::new(label);
         let store = root.store();
         store
             .save(&seed)
             .expect("the synthetic settings are written");
         seed_fetch(&store, &seed);
+        if let Some(vault) = &vault {
+            // The vault checks the saved list when a secret is removed, so it needs the store.
+            vault.watch(store.clone());
+        }
 
         let fake = FakeClients::default();
         fake.set_path(store.cache_path());
@@ -673,21 +898,37 @@ impl Fixture {
         prepare(&fake);
 
         let browser = Recorder::default();
-        let (session, state, woken) = launch(store, &fake, browser.clone());
+        let (session, state, woken) = launch(store, &fake, browser.clone(), vault.as_ref());
         Self {
             root,
             session,
             state,
             fake,
+            vault,
             woken,
             browser,
             step: 0,
         }
     }
 
+    /// The injected vault, or a failure for a test that forgot to install one.
+    fn vault(&self) -> &FakeVault {
+        self.vault
+            .as_ref()
+            .expect("this fixture installed a secret vault")
+    }
+
     /// Quits and relaunches over the same store, cache and synthetic providers.
+    ///
+    /// The vault survives the relaunch, exactly as the Keychain does: that is the whole
+    /// question a restart test asks.
     fn restart(&mut self) {
-        let (session, state, woken) = launch(self.root.store(), &self.fake, self.browser.clone());
+        let (session, state, woken) = launch(
+            self.root.store(),
+            &self.fake,
+            self.browser.clone(),
+            self.vault.as_ref(),
+        );
         self.session = session;
         self.state = state;
         self.woken = woken;
@@ -792,10 +1033,14 @@ impl Fixture {
 }
 
 /// Builds a session over `store` with the synthetic factory and the recording host.
+///
+/// `vault` is the one injection point for persisted client secrets: without it the session is
+/// the legacy one that never asks, so every test written before this contract is unchanged.
 fn launch(
     store: crate::storage::Store,
     fake: &FakeClients,
     browser: Recorder,
+    vault: Option<&FakeVault>,
 ) -> (Session, State, Receiver<()>) {
     let (wake, woken) = mpsc::channel();
     let mut session = Session::with_services(services_over(store, browser));
@@ -803,6 +1048,7 @@ fn launch(
         let _ = wake.send(());
     }));
     session.clients.factory = Some(fake.factory());
+    session.clients.secrets = vault.map(|vault| Arc::new(vault.clone()) as Arc<dyn ClientSecrets>);
     let state = session.initial();
     (session, state, woken)
 }
@@ -1794,4 +2040,685 @@ fn a_same_id_reimport_keeps_meetings_through_a_failed_inventory() {
         "the explicit binding survives: {} is still client A's",
         STUDIO
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persisted client secrets
+//
+// A client secret used to live for one session. The vault is the injection point: the session
+// reads one client at a time, keeps a secret only after a file was accepted, and deletes one
+// only after the client left the saved list. Every secret here is a synthetic marker, and
+// `Config` exposes presence only, so no test holds a raw value.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn two_clients_reload_their_saved_secrets_after_a_restart() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    vault.seed(CLIENT_B, Some(SECRET_B));
+    let mut f = Fixture::start_with_vault(
+        "clients-secrets-restart",
+        saved_state(),
+        Some(vault),
+        |_| {},
+    );
+    recovered(&mut f);
+
+    assert_eq!(
+        f.fake.secret_builds(CLIENT_A),
+        [true],
+        "A starts from its stored secret"
+    );
+    assert_eq!(
+        f.fake.secret_builds(CLIENT_B),
+        [true],
+        "B starts from its own"
+    );
+    assert!(
+        f.vault().loads().contains(&format!("load {CLIENT_A}"))
+            && f.vault().loads().contains(&format!("load {CLIENT_B}")),
+        "each client is read by its exact id: {:?}",
+        f.vault().loads()
+    );
+
+    // Quit and relaunch. Nothing survives in memory; the vault is the only source.
+    f.restart();
+    recovered(&mut f);
+    assert_eq!(
+        f.fake.secret_builds(CLIENT_A),
+        [true, true],
+        "the relaunch reads A's secret again"
+    );
+    assert_eq!(f.fake.secret_builds(CLIENT_B), [true, true]);
+    assert_eq!(
+        f.state.accounts.len(),
+        4,
+        "both clients still recover their accounts"
+    );
+    no_secret_in_state(&f.state);
+}
+
+#[test]
+fn a_client_without_a_stored_secret_is_built_without_one_and_its_peer_is_unaffected() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    let mut f = Fixture::start_with_vault(
+        "clients-secrets-partial",
+        saved_state(),
+        Some(vault),
+        |_| {},
+    );
+    recovered(&mut f);
+
+    assert_eq!(
+        f.fake.last_secret(CLIENT_A),
+        Some(true),
+        "the known client has its secret"
+    );
+    assert_eq!(
+        f.fake.last_secret(CLIENT_B),
+        Some(false),
+        "a client with no stored secret is built without one"
+    );
+    let missing = row(&f.state, CLIENT_B);
+    let hint = missing.status.as_deref().unwrap_or_default();
+    assert!(hint.contains("Client-Secret fehlt") && hint.contains("JSON"));
+    assert!(row(&f.state, CLIENT_A).status.is_none());
+    assert_eq!(
+        f.vault().ids(),
+        [CLIENT_A.to_string()],
+        "one client's secret is never offered to another: {:?}",
+        f.vault().ids()
+    );
+    assert_eq!(f.state.accounts.len(), 4);
+}
+
+#[test]
+fn a_same_id_rotation_saves_the_new_secret_and_rebuilds_only_that_client() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    vault.seed(CLIENT_B, Some(SECRET_B));
+    let mut f =
+        Fixture::start_with_vault("clients-secrets-rotate", saved_state(), Some(vault), |_| {});
+    recovered(&mut f);
+    let a = row(&f.state, CLIENT_A);
+    let b = row(&f.state, CLIENT_B);
+    let (builds_a, builds_b) = (f.fake.builds(CLIENT_A), f.fake.builds(CLIENT_B));
+    let saves_before = f.vault().saves().len();
+
+    f.session.desktop.imports.insert(
+        CLIENT_A.to_string(),
+        Config::new(CLIENT_A.to_string(), Some(SECRET_A_ROTATED.to_string())),
+    );
+    // The factory builds the candidate before the save lands; only the changed instance means
+    // the rotation was accepted and installed.
+    f.wait_for("the rotated client", |state, _| {
+        let rotated = row(state, CLIENT_A);
+        rotated.instance != a.instance && rotated.ready
+    });
+
+    assert_eq!(
+        f.fake.builds(CLIENT_A),
+        builds_a + 1,
+        "one file, one candidate build"
+    );
+
+    let saves = f.vault().saves();
+    assert_eq!(
+        saves.len(),
+        saves_before + 1,
+        "the rotation writes exactly one secret: {saves:?}"
+    );
+    let expected = format!("save {CLIENT_A} secret=true");
+    assert_eq!(
+        saves.last().map(String::as_str),
+        Some(expected.as_str()),
+        "the write names the rotated client and carries a secret: {saves:?}"
+    );
+    assert!(
+        f.vault().removes().is_empty(),
+        "a rotation deletes no secret: {:?}",
+        f.vault().removes()
+    );
+
+    // The public id is unchanged; the controls rendered against the old instance are not.
+    let rotated = row(&f.state, CLIENT_A);
+    assert_eq!(rotated.id, CLIENT_A, "the public id is the same client");
+    assert_ne!(
+        rotated.instance, a.instance,
+        "the rotation replaces the row instance, so old controls stop working"
+    );
+    assert_eq!(
+        row(&f.state, CLIENT_B).instance,
+        b.instance,
+        "the peer's controls stay valid"
+    );
+    assert_eq!(
+        f.fake.builds(CLIENT_B),
+        builds_b,
+        "the peer is never rebuilt by another client's rotation"
+    );
+    assert_eq!(f.fake.last_secret(CLIENT_A), Some(true));
+    assert!(f.vault().holds(CLIENT_A) && f.vault().holds(CLIENT_B));
+
+    // A control rendered against the replaced instance is inert.
+    f.state.dispatch(Action::ReconnectClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+        account: STUDIO.to_string(),
+    });
+    f.poll();
+    assert!(
+        f.fake.client(CLIENT_A).connects().is_empty(),
+        "the old instance must not reach a provider: {:?}",
+        f.fake.client(CLIENT_A).connects()
+    );
+    no_secret_in_state(&f.state);
+
+    f.restart();
+    recovered(&mut f);
+    assert_eq!(
+        f.fake.last_secret(CLIENT_A),
+        Some(true),
+        "the rotated secret is the one a restart starts from"
+    );
+    assert_eq!(f.fake.last_secret(CLIENT_B), Some(true));
+}
+
+#[test]
+fn a_failed_secret_save_keeps_the_active_client_and_its_stored_secret() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    vault.seed(CLIENT_B, Some(SECRET_B));
+    let mut f = Fixture::start_with_vault(
+        "clients-secrets-save-fails",
+        saved_state(),
+        Some(vault),
+        |_| {},
+    );
+    recovered(&mut f);
+    f.wait_ticks("client A's first meeting", |state, _| {
+        occurrences(state, STUDIO) == 1
+    });
+    let a = row(&f.state, CLIENT_A);
+    let b = row(&f.state, CLIENT_B);
+    let builds_b = f.fake.builds(CLIENT_B);
+    let reads_before = f.fake.client(CLIENT_A).inventory_reads();
+    let saves_before = f.vault().saves().len();
+
+    // The vault refuses the write. Nothing may be replaced on the strength of a failed save.
+    f.vault().fail_save(CLIENT_A);
+    f.session.desktop.imports.insert(
+        CLIENT_A.to_string(),
+        Config::new(CLIENT_A.to_string(), Some(SECRET_A_ROTATED.to_string())),
+    );
+    f.wait_ticks("the refused secret write to be reported", |state, _| {
+        row(state, CLIENT_A).status.is_some() || state.warnings.oauth_import.is_some()
+    });
+
+    let saves = f.vault().saves();
+    assert_eq!(
+        saves.len(),
+        saves_before + 1,
+        "exactly one write was attempted: {saves:?}"
+    );
+    let expected = format!("save {CLIENT_A} secret=true");
+    assert_eq!(
+        saves.last().map(String::as_str),
+        Some(expected.as_str()),
+        "the attempt names the client it was for: {saves:?}"
+    );
+    assert_eq!(
+        f.vault().ids().len(),
+        2,
+        "a failed write adds no entry: {:?}",
+        f.vault().ids()
+    );
+    assert!(
+        f.vault().holds(CLIENT_A) && f.vault().holds(CLIENT_B),
+        "both stored secrets survive: {:?}",
+        f.vault().ids()
+    );
+    assert_eq!(
+        f.vault().has_secret(CLIENT_A),
+        Some(true),
+        "the client's old secret is still the one the vault holds"
+    );
+
+    // The active provider is kept, and the candidate built for the refused file never started.
+    assert_eq!(
+        f.fake.client(CLIENT_A).inventory_reads(),
+        reads_before,
+        "the refused candidate started no inventory read"
+    );
+    assert_eq!(
+        row(&f.state, CLIENT_A).instance,
+        a.instance,
+        "a refused save leaves the row instance alone"
+    );
+    assert!(
+        row(&f.state, CLIENT_A).ready,
+        "the working client keeps working: {:?}",
+        row(&f.state, CLIENT_A)
+    );
+    assert_eq!(occurrences(&f.state, STUDIO), 1);
+
+    // The refusal is visible, client-local, and names nothing it must not.
+    let feedback = row(&f.state, CLIENT_A)
+        .status
+        .clone()
+        .or_else(|| f.state.warnings.oauth_import.clone())
+        .expect("a refused save is reported");
+    assert!(
+        safe(&feedback),
+        "the refusal names no client and carries no secret: {feedback}"
+    );
+
+    // The peer is untouched by another client's failed write.
+    assert_eq!(row(&f.state, CLIENT_B).instance, b.instance);
+    assert_eq!(f.fake.builds(CLIENT_B), builds_b);
+    assert_eq!(
+        row(&f.state, CLIENT_B).status,
+        None,
+        "a refused save is never reported on a peer"
+    );
+    no_secret_in_state(&f.state);
+
+    // A repaired vault accepts the same file, and only then does the client change.
+    f.vault().allow_save(CLIENT_A);
+    f.session.desktop.imports.insert(
+        CLIENT_A.to_string(),
+        Config::new(CLIENT_A.to_string(), Some(SECRET_A_ROTATED.to_string())),
+    );
+    f.wait_for("the accepted rotation", |state, _| {
+        let now = row(state, CLIENT_A);
+        now.instance != a.instance && now.ready
+    });
+    assert!(
+        f.vault().holds(CLIENT_A),
+        "the accepted secret is the one the vault now keeps"
+    );
+    assert_eq!(f.fake.last_secret(CLIENT_A), Some(true));
+    no_secret_in_state(&f.state);
+}
+
+#[test]
+fn a_failed_secret_load_blocks_only_its_owner() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    vault.seed(CLIENT_B, Some(SECRET_B));
+    vault.fail_load(CLIENT_A);
+    let mut f = Fixture::start_with_vault(
+        "clients-secrets-load-fails",
+        saved_state(),
+        Some(vault),
+        |_| {},
+    );
+
+    // The peer is never blocked by a failure that is not its own.
+    f.wait_for("client B recovered", |state, _| row(state, CLIENT_B).ready);
+    f.wait_ticks("client B's meetings", |state, _| {
+        occurrences(state, CLUB) == 1 && occurrences(state, CLUB_TWO) == 1
+    });
+    // The failure lands on A's row one turn after the worker answers.
+    f.wait_for("client A's refused load", |state, _| {
+        row(state, CLIENT_A).status.is_some()
+    });
+
+    assert_eq!(
+        f.fake.builds(CLIENT_A),
+        0,
+        "a client whose secret cannot be read is never built without it"
+    );
+    assert!(
+        !f.fake.client(CLIENT_A).asked_accounts(),
+        "a blocked client starts no provider work: {:?}",
+        f.fake.client(CLIENT_A).calls.events()
+    );
+    assert!(
+        f.fake.client(CLIENT_A).opened.events().is_empty(),
+        "a blocked client opens no browser"
+    );
+    let blocked = row(&f.state, CLIENT_A);
+    assert!(
+        !blocked.ready,
+        "a client that could not read its secret cannot start a sign-in"
+    );
+    let status = blocked
+        .status
+        .clone()
+        .expect("the failed load is visible on its own row");
+    assert!(
+        safe(&status),
+        "the failure names no client and carries no secret: {status}"
+    );
+    assert_eq!(
+        row(&f.state, CLIENT_B).status,
+        None,
+        "the peer's row carries nothing"
+    );
+
+    // A failed read is not permission to drop what the person already had.
+    assert_eq!(
+        f.state.accounts.len(),
+        4,
+        "blocking one client keeps every known row: {:?}",
+        f.state.accounts
+    );
+    for (account, client) in [
+        (STUDIO, CLIENT_A),
+        (STUDIO_TWO, CLIENT_A),
+        (CLUB, CLIENT_B),
+        (CLUB_TWO, CLIENT_B),
+    ] {
+        assert_eq!(
+            f.state.account_client_id(account),
+            Some(client),
+            "{account} keeps its owner while its client is blocked"
+        );
+    }
+    no_secret_in_state(&f.state);
+
+    // The vault recovers; that client alone starts, with its secret.
+    f.vault().allow_load(CLIENT_A);
+    f.wait_for("client A's return", |state, _| row(state, CLIENT_A).ready);
+    assert_eq!(
+        f.fake.last_secret(CLIENT_A),
+        Some(true),
+        "the repaired read supplies the stored secret, not an empty one"
+    );
+    f.wait_ticks("client A's meetings", |state, _| {
+        occurrences(state, STUDIO) == 1 && occurrences(state, STUDIO_TWO) == 1
+    });
+    assert_eq!(
+        f.fake.last_secret(CLIENT_B),
+        Some(true),
+        "the peer was never asked to recover again"
+    );
+}
+
+fn staged_in_preview(label: &str) -> (Fixture, FakeVault) {
+    let vault = FakeVault::default();
+    let mut seed = saved_state();
+    seed.accounts.retain(|a| a.id == CLUB || a.id == CLUB_TWO);
+    seed.seed_google_clients_for_test(&[CLIENT_B], &[(CLUB, CLIENT_B), (CLUB_TWO, CLIENT_B)]);
+    let mut f = Fixture::start_with_vault(label, seed, Some(vault.clone()), |_| {});
+    f.session.desktop.imports.insert(
+        CLIENT_A.into(),
+        Config::new(CLIENT_A.into(), Some(SECRET_A.into())),
+    );
+    f.poll();
+    f.wait_for("rollback marker committed", |s, _| {
+        !s.settings.staged_secret_imports.is_empty()
+    });
+    f.state.preview = crate::state::Preview::Alert;
+    f.wait_for("staged import", |_, _| vault.holds(CLIENT_A));
+    f.poll();
+    assert!(
+        !f.state
+            .settings
+            .google_client_ids
+            .contains(&CLIENT_A.to_owned())
+    );
+    let mut disk = State::default();
+    f.root.store().load(&mut disk).unwrap();
+    assert!(
+        disk.settings
+            .pending_secret_deletions
+            .contains(&CLIENT_A.to_owned())
+    );
+    (f, vault)
+}
+
+#[test]
+fn closing_preview_commits_registration_and_cancels_cleanup_before_restart() {
+    let (mut f, vault) = staged_in_preview("preview-import-commit");
+    f.state.dispatch(Action::ClosePreview);
+    f.poll();
+    f.wait_for("registered client", |s, _| {
+        s.google_clients()
+            .iter()
+            .any(|r| r.id == CLIENT_A && r.ready)
+    });
+    let mut disk = State::default();
+    f.root.store().load(&mut disk).unwrap();
+    assert!(disk.settings.pending_secret_deletions.is_empty());
+    assert!(
+        disk.settings
+            .google_client_ids
+            .contains(&CLIENT_A.to_owned())
+    );
+    f.restart();
+    f.wait_for("restored import", |s, _| row(s, CLIENT_A).ready);
+    assert!(vault.removes().is_empty());
+    assert_eq!(f.fake.last_secret(CLIENT_A), Some(true));
+}
+
+#[test]
+fn quitting_in_preview_cleans_up_an_unregistered_import_on_restart() {
+    let (mut f, vault) = staged_in_preview("preview-import-restart");
+    f.restart();
+    f.wait_for("orphan cleanup", |s, _| {
+        !vault.holds(CLIENT_A) && s.settings.pending_secret_deletions.is_empty()
+    });
+    assert!(
+        !f.state
+            .settings
+            .google_client_ids
+            .contains(&CLIENT_A.to_owned())
+    );
+}
+
+#[test]
+fn denied_delete_survives_restart_and_cannot_erase_a_later_import() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    lock(&vault.failing_deletes).insert(CLIENT_A.into());
+    let mut f =
+        Fixture::start_with_vault("delete-restart", saved_state(), Some(vault.clone()), |_| {});
+    recovered(&mut f);
+    remove_studio_client(&mut f);
+    f.wait_for("denied removal", |s, _| {
+        s.warnings.oauth_import.is_some() && vault.removes().len() == 1
+    });
+    let builds = f.fake.builds(CLIENT_A);
+    f.restart();
+    f.state.dispatch(Action::AddGoogleClient(CLIENT_A.into()));
+    f.wait_for("retry after launch", |s, fake| {
+        vault.removes().len() >= 2 && s.warnings.oauth_import.is_some()
+            || fake.builds(CLIENT_A) > builds
+    });
+    assert_eq!(
+        f.fake.builds(CLIENT_A),
+        builds,
+        "old secret must stay quarantined"
+    );
+    assert!(vault.holds(CLIENT_A));
+    lock(&vault.failing_deletes).clear();
+    f.step += 31;
+    f.poll();
+    f.wait_for("clean re-add", |s, _| row(s, CLIENT_A).ready);
+    assert!(!vault.holds(CLIENT_A));
+    assert_eq!(f.fake.last_secret(CLIENT_A), Some(false));
+    let old = row(&f.state, CLIENT_A).instance;
+    f.session.desktop.imports.insert(
+        CLIENT_A.into(),
+        Config::new(CLIENT_A.into(), Some(SECRET_A_ROTATED.into())),
+    );
+    f.wait_for("fresh rotation", |s, _| {
+        row(s, CLIENT_A).instance != old && row(s, CLIENT_A).ready
+    });
+    let count = vault.removes().len();
+    f.restart();
+    f.wait_for("fresh restart", |s, _| row(s, CLIENT_A).ready);
+    assert_eq!(vault.removes().len(), count);
+    assert_eq!(f.fake.last_secret(CLIENT_A), Some(true));
+}
+
+#[test]
+fn a_removed_client_loses_only_its_own_secret_after_the_removal_is_saved() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    vault.seed(CLIENT_B, Some(SECRET_B));
+    let mut f = Fixture::start_with_vault(
+        "clients-secrets-client-removed",
+        saved_state(),
+        Some(vault),
+        |_| {},
+    );
+    recovered(&mut f);
+    let builds_a = f.fake.builds(CLIENT_A);
+
+    remove_studio_client(&mut f);
+
+    // The deletion runs on the vault's own worker after the settings write, so wait for the
+    // answer and the entry to be gone, not for the state.
+    let vault = f.vault().clone();
+    f.wait_for("the deleted secret", |_, _| {
+        vault.removes().len() == 1 && !vault.holds(CLIENT_A)
+    });
+
+    assert_eq!(
+        vault.removes(),
+        [format!("remove {CLIENT_A}")],
+        "only the removed client's secret is deleted"
+    );
+    assert!(
+        !vault.holds(CLIENT_A),
+        "the removed client leaves no secret behind"
+    );
+    assert_eq!(
+        vault.ids(),
+        [CLIENT_B.to_string()],
+        "the peer keeps its own secret: {:?}",
+        vault.ids()
+    );
+    assert_eq!(vault.has_secret(CLIENT_B), Some(true));
+    assert_eq!(
+        saved_list(&f),
+        [CLIENT_B.to_string()],
+        "the saved list no longer names the removed client"
+    );
+    assert_eq!(
+        vault.saved_list_at_removal(),
+        [(CLIENT_A.to_string(), false)],
+        "the saved list changed before the secret was deleted"
+    );
+    no_secret_in_state(&f.state);
+
+    f.restart();
+    f.wait_for("the surviving client", |state, _| {
+        row(state, CLIENT_B).ready
+    });
+    assert!(
+        f.state
+            .google_clients()
+            .iter()
+            .all(|client| client.id != CLIENT_A),
+        "a restart cannot resurrect the removed client: {:?}",
+        f.state.google_clients()
+    );
+    assert_eq!(
+        f.fake.builds(CLIENT_A),
+        builds_a,
+        "a removed client is never built again, so its deleted secret is never asked for"
+    );
+    assert_eq!(
+        f.fake.last_secret(CLIENT_B),
+        Some(true),
+        "the peer still starts from its own secret after the restart"
+    );
+    no_secret_in_state(&f.state);
+}
+
+#[test]
+fn removing_an_account_keeps_its_clients_secret() {
+    let vault = FakeVault::default();
+    vault.seed(CLIENT_A, Some(SECRET_A));
+    vault.seed(CLIENT_B, Some(SECRET_B));
+    let mut f = Fixture::start_with_vault(
+        "clients-secrets-account-removed",
+        saved_state(),
+        Some(vault),
+        |_| {},
+    );
+    recovered(&mut f);
+    let a = row(&f.state, CLIENT_A);
+
+    f.state.dispatch(Action::RemoveClientAccount {
+        client: CLIENT_A.to_string(),
+        instance: a.instance,
+        account: STUDIO.to_string(),
+    });
+    f.state.dispatch(Action::ConfirmRemoveAccount);
+    f.wait_for("the confirmed account removal", |state, _| {
+        state.account(STUDIO).is_none()
+    });
+
+    assert_eq!(
+        f.fake.client(CLIENT_A).removals(),
+        [STUDIO.to_string()],
+        "the provider dropped exactly the named account"
+    );
+    // Nothing schedules a secret deletion, now or on a later turn.
+    for _ in 0..3 {
+        f.poll();
+    }
+    assert!(
+        f.vault().removes().is_empty(),
+        "an account removal is not a client removal: {:?}",
+        f.vault().removes()
+    );
+    assert_eq!(
+        f.vault().has_secret(CLIENT_A),
+        Some(true),
+        "the client keeps the secret its remaining accounts need"
+    );
+    assert_eq!(f.vault().has_secret(CLIENT_B), Some(true));
+    assert!(
+        f.state
+            .google_clients()
+            .iter()
+            .any(|client| client.id == CLIENT_A),
+        "the client itself stays: {:?}",
+        f.state.google_clients()
+    );
+    assert!(
+        f.state.account(STUDIO_TWO).is_some(),
+        "its other account stays"
+    );
+
+    f.restart();
+    f.wait_for("the retained client", |state, _| row(state, CLIENT_A).ready);
+    assert_eq!(
+        f.fake.last_secret(CLIENT_A),
+        Some(true),
+        "after the restart the retained client still has its secret"
+    );
+    assert!(
+        f.state.account(STUDIO_TWO).is_some(),
+        "the remaining account recovers"
+    );
+    no_secret_in_state(&f.state);
+}
+
+#[test]
+fn a_session_without_a_vault_never_asks_for_a_secret() {
+    let mut f = Fixture::start("clients-secrets-absent");
+    recovered(&mut f);
+
+    assert!(
+        f.vault.is_none(),
+        "the legacy fixture installs no vault at all"
+    );
+    assert!(
+        f.fake.secret_builds(CLIENT_A).iter().all(|has| !has),
+        "a session without a vault builds a client without a secret: {:?}",
+        f.fake.secret_builds(CLIENT_A)
+    );
+    assert!(
+        f.fake.secret_builds(CLIENT_B).iter().all(|has| !has),
+        "and does the same for every other client"
+    );
+    assert_eq!(f.state.accounts.len(), 4, "no existing behaviour changed");
 }

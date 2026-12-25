@@ -2834,3 +2834,264 @@ fn an_account_added_again_after_removal_fetches_and_publishes_again() {
         "a re-added account is published again"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Account diagnostics
+//
+// Every row is per account: its own last successful completion, its own failure and its own
+// retry. A failed attempt and another account's success must leave the timestamp alone.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_refresh_records_its_accounts_last_success() {
+    let mut h = harness();
+    let mut state = state_at(NOW);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ACCOUNT),
+        Some(NOW),
+        "the account's own completion is its last success"
+    );
+    assert_eq!(
+        state.diagnostics.failure(ACCOUNT),
+        None,
+        "a completed fetch reports no failure"
+    );
+}
+
+#[test]
+fn a_failed_attempt_keeps_the_last_success_it_cannot_replace() {
+    let mut h = harness();
+    let mut state = state_at(NOW);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+
+    h.fail.store(true, Ordering::SeqCst);
+    state.now = local_time(NOW + 120);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ACCOUNT),
+        Some(NOW),
+        "a failure must not overwrite the last success"
+    );
+    assert!(
+        state.diagnostics.failure(ACCOUNT).is_some(),
+        "the failed attempt is reported"
+    );
+}
+
+#[test]
+fn another_accounts_success_never_advances_a_failing_account() {
+    let mut h = twin_harness();
+    let mut state = two_account_state(NOW);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+    assert_eq!(state.diagnostics.last_success(ALPHA), Some(NOW));
+    assert_eq!(state.diagnostics.last_success(BETA), Some(NOW));
+
+    lock(&h.world).offline.insert(BETA.to_string());
+    state.now = local_time(NOW + 120);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ALPHA),
+        Some(NOW + 120),
+        "the live account advances"
+    );
+    assert_eq!(
+        state.diagnostics.last_success(BETA),
+        Some(NOW),
+        "the failing account keeps its own, older success"
+    );
+    assert_eq!(state.diagnostics.failure(ALPHA), None);
+    assert!(
+        state.diagnostics.failure(BETA).is_some(),
+        "only the failing account reports a failure"
+    );
+}
+
+#[test]
+fn a_saved_last_success_is_visible_before_any_fetch_lands() {
+    let mut h = twin_harness();
+    let mut state = two_account_state(NOW);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+
+    // A relaunch reads the cache. Its fetch is held at the gate, so the saved time is all
+    // there is when the first turn publishes.
+    lock(&h.world).offline.insert(ALPHA.to_string());
+    let gate = closed_gate();
+    let mut restarted = Runtime::new(
+        Box::new(ClientTransport {
+            twin: Twin {
+                records: h.records.clone(),
+                world: Arc::clone(&h.world),
+            },
+            gate: Some(Arc::clone(&gate)),
+        }),
+        cache(&h.root),
+        h.root.path().join("event-cache.json"),
+    );
+    let mut relaunched = two_account_state(NOW + 600);
+    restarted.poll(&mut relaunched);
+
+    assert_eq!(
+        relaunched.diagnostics.last_success(ALPHA),
+        Some(NOW),
+        "the cached success is shown without a fetch"
+    );
+
+    // The held attempt fails. It is reported next to the time it could not replace.
+    open(&gate);
+    restarted.settle(&mut relaunched);
+    assert!(
+        relaunched.diagnostics.failure(ALPHA).is_some(),
+        "the failed attempt is reported next to the saved success"
+    );
+    assert_eq!(
+        relaunched.diagnostics.last_success(ALPHA),
+        Some(NOW),
+        "and it never replaces that saved success"
+    );
+}
+
+#[test]
+fn a_superseded_generation_records_neither_success_nor_failure() {
+    let mut h = harness();
+    let mut state = state_at(NOW);
+    h.runtime.request(&state);
+    h.runtime.suspend();
+    // The held result lands stale; the replacement this turn requests runs afterwards.
+    h.runtime.settle(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ACCOUNT),
+        None,
+        "a discarded payload is not a success"
+    );
+    assert_eq!(
+        state.diagnostics.failure(ACCOUNT),
+        None,
+        "a discarded payload is not a failure either"
+    );
+}
+
+#[test]
+fn a_removed_account_loses_its_last_success() {
+    let mut h = harness();
+    let mut state = state_at(NOW);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+    assert_eq!(state.diagnostics.last_success(ACCOUNT), Some(NOW));
+
+    state.publish_accounts(Vec::new());
+    h.runtime.poll(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ACCOUNT),
+        None,
+        "a removed account keeps no last success"
+    );
+    assert_eq!(state.diagnostics.failure(ACCOUNT), None);
+}
+
+#[test]
+fn a_disabled_account_loses_its_last_success() {
+    let mut h = harness();
+    let mut state = state_at(NOW);
+    h.runtime.request(&state);
+    h.runtime.settle(&mut state);
+    assert_eq!(state.diagnostics.last_success(ACCOUNT), Some(NOW));
+
+    state.accounts[0].enabled = false;
+    state.refresh();
+    h.runtime.poll(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ACCOUNT),
+        None,
+        "a paused account keeps no last success"
+    );
+}
+
+#[test]
+fn a_combined_turn_records_each_clients_last_success() {
+    let mut h = combined_harness();
+    let mut state = combined_state(NOW);
+    h.combined.request(&state);
+    h.combined.settle(&mut state);
+
+    assert_eq!(state.diagnostics.last_success(ALPHA), Some(NOW));
+    assert_eq!(state.diagnostics.last_success(BETA), Some(NOW));
+
+    // One client fails. Its account keeps its own time; the peer's success is not borrowed.
+    h.set_offline(CLIENT_TWO, BETA, true);
+    state.now = local_time(NOW + 120);
+    h.combined.request_client(CLIENT_TWO, &state);
+    h.combined.settle(&mut state);
+
+    assert_eq!(
+        state.diagnostics.last_success(ALPHA),
+        Some(NOW),
+        "a peer's refresh does not advance this account"
+    );
+    assert_eq!(
+        state.diagnostics.last_success(BETA),
+        Some(NOW),
+        "the failing client keeps its account's last success"
+    );
+    assert!(state.diagnostics.failure(BETA).is_some());
+    assert_eq!(state.diagnostics.failure(ALPHA), None);
+}
+
+#[test]
+fn staggered_failed_clients_show_their_own_retry_not_the_host_wakeup() {
+    let mut h = combined_harness();
+    // Cross a displayed minute boundary before the first client's timer is due.
+    let mut state = combined_state(NOW + 30);
+    h.set_offline(CLIENT_ONE, ALPHA, true);
+    h.set_offline(CLIENT_TWO, BETA, true);
+    h.combined.request(&state);
+    h.combined.settle(&mut state);
+    state.now = local_time(NOW + 60);
+    h.combined.request_client(CLIENT_TWO, &state);
+    h.combined.settle(&mut state);
+
+    let first = h.runtime_mut(CLIENT_ONE).next_refresh_at().unwrap();
+    let second = h.runtime_mut(CLIENT_TWO).next_refresh_at().unwrap();
+    assert_eq!(second - first, 30);
+    assert_eq!(h.combined.next_refresh_at(), Some(first));
+    for (id, deadline) in [(ALPHA, first), (BETA, second)] {
+        let lines = crate::diagnostics::account_lines(&state, id);
+        let expected = format!("Nächster Versuch: {}", local_time(deadline).format("%H:%M"));
+        assert!(lines.last().unwrap().ends_with(&expected), "{lines:?}");
+    }
+}
+
+#[test]
+fn removing_a_client_drops_only_its_diagnostics_rows() {
+    let mut h = combined_harness();
+    let mut state = combined_state(NOW);
+    h.combined.request(&state);
+    h.combined.settle(&mut state);
+
+    assert!(h.combined.drained(CLIENT_TWO));
+    h.combined.remove(CLIENT_TWO);
+    h.combined.poll(&mut state, true);
+
+    assert_eq!(
+        state.diagnostics.last_success(BETA),
+        None,
+        "a removed client's rows go with it, even while the inventory still lists it"
+    );
+    assert_eq!(
+        state.diagnostics.last_success(ALPHA),
+        Some(NOW),
+        "the peer keeps its own row"
+    );
+}

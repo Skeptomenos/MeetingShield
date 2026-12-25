@@ -68,9 +68,12 @@
 //! | anything else | `super::Error::InvalidResponse` | `super::Error::InvalidResponse` |
 //!
 //! A read answers [`super::ReadError::Unauthorized`] on 401, so the caller can
-//! refresh once, and otherwise classifies into the engine's
-//! [`Failure`]: rate limits, unavailability,
-//! offline, invalid response. It never retries by itself.
+//! refresh once, and otherwise carries the peer's answer as [`Failure::Http`]:
+//! the status exactly as received, plus whether Google called it a rate limit
+//! (429, or a 403 with a quota reason). A transport that never answered is
+//! [`Failure::Timeout`], [`Failure::Network`] or [`Failure::Offline`], and a body
+//! over the bound or outside UTF-8 is [`Failure::InvalidResponse`]. It never
+//! retries by itself.
 //!
 //! # What a granted scope must look like
 //!
@@ -465,8 +468,9 @@ fn token_transport(transport: Transport) -> super::Error {
 
 fn read_transport(transport: Transport) -> super::ReadError {
     let failure = match transport {
+        Transport::Timeout => Failure::Timeout,
         Transport::Offline => Failure::Offline,
-        Transport::Timeout | Transport::Failed => Failure::Unavailable,
+        Transport::Failed => Failure::Network,
         Transport::TooLarge => Failure::InvalidResponse,
     };
     super::ReadError::Failed(failure)
@@ -579,17 +583,26 @@ fn token_failure(kind: Kind, status: u16, body: &[u8]) -> super::Error {
 // ---- read answers ---------------------------------------------------------
 
 /// Classifies a non-2xx read answer into the engine's failure class.
+///
+/// 401 is [`super::ReadError::Unauthorized`] so the caller can refresh once; every
+/// other status becomes [`Failure::Http`] carrying the status exactly as received and
+/// whether Google called it a rate limit. Nothing here retries or delays.
 fn read_failure(status: u16, body: &[u8]) -> super::ReadError {
-    let failure = match status {
-        401 => return super::ReadError::Unauthorized,
-        408 | 425 => Failure::Unavailable,
-        429 => Failure::RateLimited,
-        400..=499 if is_rate_limited(body) => Failure::RateLimited,
-        400..=499 => Failure::InvalidResponse,
-        500..=599 => Failure::Unavailable,
-        _ => Failure::InvalidResponse,
-    };
-    super::ReadError::Failed(failure)
+    if status == 401 {
+        return super::ReadError::Unauthorized;
+    }
+    super::ReadError::Failed(Failure::Http {
+        status,
+        rate_limited: is_rate_limited_answer(status, body),
+    })
+}
+
+/// Whether an answered status is Google's rate limit rather than a refusal.
+///
+/// 429 is the rate-limit status. A 403 is one only when its body names a quota reason;
+/// the same body on a 5xx is a server fault, not a request to slow down.
+fn is_rate_limited_answer(status: u16, body: &[u8]) -> bool {
+    status == 429 || ((400..=499).contains(&status) && is_rate_limited(body))
 }
 
 #[derive(Deserialize)]
@@ -1562,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn get_classifies_rate_limits() {
+    fn get_carries_the_exact_status_and_rate_limit_flag() {
         for (status, body) in [
             (429, r#"{"error":{"code":429}}"#.to_string()),
             (
@@ -1582,14 +1595,17 @@ mod tests {
             let (http, _) = http(vec![reply(status, &body)]);
             assert_eq!(
                 read_failed(http.get(ACCESS, &url(LIST_URL))),
-                Failure::RateLimited,
+                Failure::Http {
+                    status,
+                    rate_limited: true,
+                },
                 "{status} {body}"
             );
         }
     }
 
     #[test]
-    fn get_classifies_a_permanent_rejection() {
+    fn get_carries_the_exact_status_of_a_permanent_rejection() {
         for (status, body) in [
             (
                 403,
@@ -1597,35 +1613,42 @@ mod tests {
             ),
             (404, r#"{"error":{"code":404}}"#),
             (410, "{}"),
+            (400, ""),
             (302, ""),
             (301, ""),
         ] {
             let (http, _) = http(vec![reply(status, body)]);
             assert_eq!(
                 read_failed(http.get(ACCESS, &url(LIST_URL))),
-                Failure::InvalidResponse,
+                Failure::Http {
+                    status,
+                    rate_limited: false,
+                },
                 "{status} {body}"
             );
         }
     }
 
     #[test]
-    fn get_classifies_an_unavailable_server() {
-        for status in [408, 500, 502, 503, 504] {
+    fn get_carries_the_exact_status_of_a_server_error() {
+        for status in [408, 425, 500, 502, 503, 504] {
             let (http, _) = http(vec![reply(status, "{}")]);
             assert_eq!(
                 read_failed(http.get(ACCESS, &url(LIST_URL))),
-                Failure::Unavailable,
+                Failure::Http {
+                    status,
+                    rate_limited: false,
+                },
                 "{status}"
             );
         }
     }
 
     #[test]
-    fn get_classifies_transport_failures() {
+    fn get_separates_timeout_network_and_offline() {
         let cases = [
-            (Transport::Timeout, Failure::Unavailable),
-            (Transport::Failed, Failure::Unavailable),
+            (Transport::Timeout, Failure::Timeout),
+            (Transport::Failed, Failure::Network),
             (Transport::Offline, Failure::Offline),
             (Transport::TooLarge, Failure::InvalidResponse),
         ];
@@ -1856,6 +1879,34 @@ mod tests {
             );
         }
         assert_eq!(events.len(), 2);
+    }
+
+    /// A peer error reaches the engine unchanged: the exact status and the
+    /// rate-limit flag survive the allowlist and the engine's own transport trait.
+    #[test]
+    fn the_engine_calendar_read_carries_the_peer_status_and_rate_limit() {
+        for (status, body, rate_limited) in [
+            (429, r#"{"error":{"code":429}}"#, true),
+            (403, r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#, true),
+            (404, r#"{"error":{"code":404}}"#, false),
+            (503, "{}", false),
+        ] {
+            let (client, fake) = http(vec![reply(status, body)]);
+            let mut router = Router {
+                http: client,
+                sent: Vec::new(),
+            };
+            let result = shield_engine::sync::google::calendars(&mut router, &engine_account());
+            assert_eq!(
+                result.err(),
+                Some(Failure::Http {
+                    status,
+                    rate_limited,
+                }),
+                "{status} {body}"
+            );
+            assert_eq!(fake.count(), 1, "{status} reached the wire once");
+        }
     }
 
     // ---- wire and client ------------------------------------------------

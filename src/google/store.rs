@@ -113,6 +113,33 @@
 //! - [`super::Token`] has no `Debug`. No error carries a payload, a token, a refresh token
 //!   or a Keychain status. Nothing here logs.
 //!
+//! # Desktop client secret
+//!
+//! An imported desktop client secret is durable state too, and it lives here, in its own
+//! service: [`secret_service`] is [`client_service`] plus [`SECRET_SUFFIX`], holding the
+//! single item [`SECRET_ITEM`]. So the two stores never meet: no token write or cleanup can
+//! name a secret item, no secret write or removal can name a token item, and the secret is
+//! never in a token service. The service is derived from the public client id alone, so it
+//! is stable across restarts and never spells the id. [`Secrets`] serves one client id per
+//! call and keeps no secret between calls.
+//!
+//! - The payload is `{"clientID":…,"clientSecret":…}` and nothing else. An unknown field is
+//!   not a payload this build wrote, so the read is [`super::Error::Storage`].
+//! - Read and write validate against the import rules (`import::valid_id`,
+//!   `import::valid_secret`, shared not copied): a stored item that fails them, or that names
+//!   another client id, is [`super::Error::Storage`], and a configuration that fails them is
+//!   [`super::Error::Configuration`] and is never written.
+//! - Only a canonical client id addresses an item, so an id the import path would refuse can
+//!   neither read nor delete another id's service. Its read is empty and its removal is a
+//!   no-op; a save with such an id is refused.
+//! - The write is held to [`SECRET_LIMIT`], the cap a read enforces, so this store never
+//!   writes an item its own read would refuse.
+//! - One Keychain update replaces the one item, so a rotation is atomic: a reader sees the
+//!   previous secret or the new one, and a failed write keeps the previous secret.
+//! - Removal deletes only that client's item. An absent secret is not an error.
+//! - Nothing here logs, and no error carries a secret. The trait in `super` has no getter:
+//!   the value is read only by the transport that sends it.
+//!
 //! # Failure rules
 //!
 //! - No collection, no prior layout: empty inventory, no error.
@@ -158,6 +185,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shield_engine::sync::Account;
 
+use super::import::{valid_id as valid_client_id, valid_secret};
+
 #[cfg(target_os = "macos")]
 use security_framework::passwords::{
     PasswordOptions, delete_generic_password_options, generic_password,
@@ -173,6 +202,17 @@ const CLIENT_PREFIX: &str = "com.skeptomenos.meetingshield.rune.keychain.client.
 
 /// The collection item: Swift's `tokenCollectionKey`.
 const COLLECTION: &str = "google.oauth.tokens";
+/// The suffix of one client's desktop client secret service.
+///
+/// The service is [`client_service`] plus this suffix, so a secret and its client's tokens
+/// never share a service: no token write or cleanup can name a secret item, and no secret
+/// write or removal can name a token item. The token suffix is a fixed 32 hex characters
+/// and this one is longer, so no client's secret service can equal any token service.
+const SECRET_SUFFIX: &str = ".clientsecret";
+/// The one item of a secret service. Never a `google.oauth.token*` name.
+const SECRET_ITEM: &str = "google.oauth.client-secret";
+/// Bound the payload one read accepts, as the import path bounds its own input.
+const SECRET_LIMIT: usize = 64 * 1024;
 /// The prior per-account index: Swift's `tokenIndexKey`.
 const PRIOR_INDEX: &str = "google.oauth.tokens.index";
 /// The oldest single-token item: Swift's `legacyTokenKey`.
@@ -255,6 +295,14 @@ fn client_service(client: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{CLIENT_PREFIX}{suffix}")
+}
+
+/// The service of one client's desktop client secret.
+///
+/// Derived from the same public client id as [`client_service`], and a different service:
+/// a secret is never stored beside a token, and its own item name cannot match a token item.
+fn secret_service(client: &str) -> String {
+    format!("{}{SECRET_SUFFIX}", client_service(client))
 }
 
 impl Keychain {
@@ -526,6 +574,99 @@ impl super::Store for Keychain {
     }
 }
 
+/// The desktop client secrets this build stores, in their own scoped services.
+///
+/// One item in one service per public client id: [`secret_service`] holds [`SECRET_ITEM`].
+/// Every call derives the service from the id it is given, so one instance serves every
+/// client and holds no secret of its own between calls. Nothing here reads, writes or
+/// deletes a token, and no token cleanup can reach a secret.
+pub(super) struct Secrets {
+    bytes: Box<dyn Bytes>,
+}
+
+impl Secrets {
+    /// The system Keychain, in this build's secret services.
+    #[cfg(not(test))]
+    pub(super) fn system() -> Self {
+        Self {
+            bytes: Box::new(SystemBytes),
+        }
+    }
+
+    /// The stored secret of one client, when one is present and trustworthy.
+    ///
+    /// Only a canonical client id names an item. An id the import path would refuse names no
+    /// item this build could have written, so the read is empty rather than a lookup of some
+    /// other id's service. The item must decode, name exactly the requested client, and pass
+    /// the import rules; anything else is [`super::Error::Storage`]: a caller never receives
+    /// a secret this build cannot verify as that client's.
+    fn stored(&self, id: &str) -> Result<Option<super::Config>, super::Error> {
+        if !valid_client_id(id) {
+            return Ok(None);
+        }
+        let Some(payload) = self.bytes.read(&secret_service(id), SECRET_ITEM)? else {
+            return Ok(None);
+        };
+        if payload.len() > SECRET_LIMIT {
+            return Err(super::Error::Storage);
+        }
+        let record: SecretRecord = decode(&payload)?;
+        if record.client_id != id || !valid_secret(&record.secret) {
+            return Err(super::Error::Storage);
+        }
+        Ok(Some(super::Config::new(
+            record.client_id,
+            Some(record.secret),
+        )))
+    }
+}
+
+impl super::ClientSecrets for Secrets {
+    fn load(&self, id: &str) -> Result<Option<super::Config>, super::Error> {
+        self.stored(id)
+    }
+
+    /// Validate the configuration, then replace the client's one item in one write.
+    ///
+    /// A value the import path would refuse is [`super::Error::Configuration`] and nothing is
+    /// written, so a stored secret is always one the transport can use. The write is also
+    /// held to the read cap, so this store never writes an item its own read would refuse.
+    /// One Keychain update replaces the item, so a reader sees the previous secret or the new
+    /// one. No read precedes the write: the item is this build's own and self-describing, so
+    /// a corrupt leftover is repaired by the next save instead of blocking it.
+    fn save(&self, config: &super::Config) -> Result<(), super::Error> {
+        let Some(secret) = config.client_secret.as_deref() else {
+            return Err(super::Error::Configuration);
+        };
+        let id = config.client_id.as_str();
+        if !valid_client_id(id) || !valid_secret(secret) {
+            return Err(super::Error::Configuration);
+        }
+        let payload = serde_json::to_vec(&SecretRecord {
+            client_id: id.to_owned(),
+            secret: secret.to_owned(),
+        })
+        .map_err(|_| super::Error::Storage)?;
+        if payload.len() > SECRET_LIMIT {
+            return Err(super::Error::Storage);
+        }
+        self.bytes.write(&secret_service(id), SECRET_ITEM, &payload)
+    }
+
+    /// Delete this client's item, and nothing else.
+    ///
+    /// Only a canonical client id names an item, so an id the import path would refuse
+    /// removes nothing: it cannot address another id's service. A valid id names exactly its
+    /// own secret service, never a token item and never another client's secret. An absent
+    /// secret is not an error, matching the token store's delete.
+    fn remove(&self, id: &str) -> Result<(), super::Error> {
+        if !valid_client_id(id) {
+            return Ok(());
+        }
+        self.bytes.delete(&secret_service(id), SECRET_ITEM)
+    }
+}
+
 /// What one cleanup pass found in the prior account index.
 ///
 /// The index is the only record of the per-account items, so an index this pass cannot read
@@ -642,6 +783,19 @@ struct PriorIndex {
     account_ids: Vec<String>,
 }
 
+/// One stored desktop client secret, in the service derived from its own client id.
+///
+/// Strict: this build is the only writer of the item, so a field it does not declare means
+/// the payload is not its own, and a partly understood secret is refused rather than used.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRecord {
+    #[serde(rename = "clientID")]
+    client_id: String,
+    #[serde(rename = "clientSecret")]
+    secret: String,
+}
+
 /// Validate the inventory and turn it into payload records.
 ///
 /// A save that would file a credential under the wrong account, or under no account,
@@ -747,7 +901,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::google::{Error, Store, Token};
+    use crate::google::{ClientSecrets, Config, Error, Store, Token};
 
     /// The two read-only scopes of `AppIdentity.googleScopes`.
     const SCOPE: &str = "https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/calendar.calendarlist.readonly";
@@ -2294,5 +2448,380 @@ mod tests {
             !service.contains("1234567890"),
             "the service name does not spell the public client id"
         );
+    }
+
+    // Desktop client secret: one item in its own service, one per public client id.
+
+    /// Two synthetic desktop client ids, in the shape Google exports.
+    const A: &str = "1234567890-abcdefghijklmnop.apps.googleusercontent.com";
+    const B: &str = "1234567891-abcdefghijklmnop.apps.googleusercontent.com";
+    const SECRET_A: &str = "synthetic-secret-a";
+    const SECRET_B: &str = "synthetic-secret-b";
+
+    /// The secret store under test, over injected bytes.
+    fn secrets(fake: &FakeBytes) -> Secrets {
+        Secrets {
+            bytes: Box::new(fake.clone()),
+        }
+    }
+
+    fn configuration(id: &str, secret: &str) -> Config {
+        Config::new(id.to_owned(), Some(secret.to_owned()))
+    }
+
+    fn secret_item(fake: &FakeBytes, id: &str) -> Option<Vec<u8>> {
+        fake.state()
+            .items
+            .get(&(secret_service(id), SECRET_ITEM.to_owned()))
+            .cloned()
+    }
+
+    fn secret_text(fake: &FakeBytes, id: &str) -> Option<String> {
+        secret_item(fake, id).map(|payload| String::from_utf8_lossy(&payload).into_owned())
+    }
+
+    /// The secret bytes the store persisted, read the way the next launch would.
+    fn stored_secret(fake: &FakeBytes, id: &str) -> Option<String> {
+        let text = secret_text(fake, id)?;
+        let value: Value = serde_json::from_str(&text).expect("secret json");
+        value["clientSecret"].as_str().map(str::to_owned)
+    }
+
+    #[test]
+    fn a_client_secret_survives_a_restart() {
+        let fake = FakeBytes::default();
+        secrets(&fake)
+            .save(&configuration(A, SECRET_A))
+            .expect("save");
+
+        // The next launch builds a new store over the same Keychain.
+        let loaded = secrets(&fake)
+            .load(A)
+            .expect("load")
+            .expect("a stored secret");
+        assert_eq!(loaded.client_id(), A);
+        assert!(loaded.has_secret());
+        assert_eq!(stored_secret(&fake, A).as_deref(), Some(SECRET_A));
+        assert_eq!(
+            fake.items_in(&secret_service(A)),
+            BTreeSet::from([SECRET_ITEM.to_owned()]),
+            "one item, in the client's secret service"
+        );
+    }
+
+    #[test]
+    fn a_client_without_a_stored_secret_reads_as_none() {
+        let fake = FakeBytes::default();
+        assert!(secrets(&fake).load(A).expect("load").is_none());
+    }
+
+    #[test]
+    fn a_rotation_replaces_the_previous_secret_in_one_item() {
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        store.save(&configuration(A, SECRET_A)).expect("save");
+
+        store.save(&configuration(A, SECRET_B)).expect("rotate");
+
+        assert_eq!(stored_secret(&fake, A).as_deref(), Some(SECRET_B));
+        assert_eq!(
+            fake.items_in(&secret_service(A)).len(),
+            1,
+            "one item holds the live secret"
+        );
+        assert!(
+            !secret_text(&fake, A).expect("item").contains(SECRET_A),
+            "the replaced secret is gone from the payload"
+        );
+        assert!(
+            secrets(&fake)
+                .load(A)
+                .expect("load")
+                .expect("a secret")
+                .has_secret()
+        );
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_the_previous_secret() {
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        store.save(&configuration(A, SECRET_A)).expect("save");
+        let before = fake.snapshot();
+        fake.fail_writes();
+
+        assert_eq!(
+            store.save(&configuration(A, SECRET_B)),
+            Err(Error::Storage),
+            "a failed write is reported, never treated as a rotation"
+        );
+        assert_eq!(fake.snapshot(), before, "the previous secret survives");
+        assert!(store.load(A).expect("load").expect("a secret").has_secret());
+        assert_eq!(stored_secret(&fake, A).as_deref(), Some(SECRET_A));
+    }
+
+    #[test]
+    fn an_unreadable_secret_fails_closed() {
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        store.save(&configuration(A, SECRET_A)).expect("save");
+        fake.fail_reads();
+
+        assert_storage_error(store.load(A));
+    }
+
+    #[test]
+    fn a_corrupt_secret_is_refused_and_left_in_place() {
+        let fake = FakeBytes::default();
+        let service = secret_service(A);
+        let cases = [
+            ("undecodable".to_string(), "not json".to_string()),
+            (
+                "empty secret".to_string(),
+                json!({"clientID": A, "clientSecret": ""}).to_string(),
+            ),
+            (
+                "not graphic".to_string(),
+                json!({"clientID": A, "clientSecret": "bad secret"}).to_string(),
+            ),
+            (
+                "another client".to_string(),
+                json!({"clientID": B, "clientSecret": SECRET_B}).to_string(),
+            ),
+            (
+                "missing secret".to_string(),
+                json!({"clientID": A}).to_string(),
+            ),
+            (
+                "unknown field".to_string(),
+                json!({"clientID": A, "clientSecret": SECRET_A, "future": 1}).to_string(),
+            ),
+        ];
+
+        for (label, payload) in cases {
+            fake.state().items.insert(
+                (service.clone(), SECRET_ITEM.to_owned()),
+                payload.into_bytes(),
+            );
+            let before = fake.snapshot();
+
+            assert_storage_error(secrets(&fake).load(A));
+
+            assert_eq!(fake.snapshot(), before, "{label}: nothing rewritten");
+        }
+    }
+
+    #[test]
+    fn an_oversized_secret_payload_is_refused() {
+        let fake = FakeBytes::default();
+        let payload = json!({
+            "clientID": A,
+            "clientSecret": "x".repeat(SECRET_LIMIT + 1),
+        })
+        .to_string();
+        fake.state().items.insert(
+            (secret_service(A), SECRET_ITEM.to_owned()),
+            payload.into_bytes(),
+        );
+
+        assert_storage_error(secrets(&fake).load(A));
+    }
+
+    #[test]
+    fn a_secret_the_import_path_would_refuse_is_never_stored() {
+        let fake = FakeBytes::default();
+        let cases = [
+            (
+                "no domain suffix",
+                Config::new("1234567890-abc".to_owned(), Some(SECRET_A.to_owned())),
+            ),
+            (
+                "no project number",
+                Config::new(
+                    "client-.apps.googleusercontent.com".to_owned(),
+                    Some(SECRET_A.to_owned()),
+                ),
+            ),
+            (
+                "empty suffix",
+                Config::new(
+                    "1234567890-.apps.googleusercontent.com".to_owned(),
+                    Some(SECRET_A.to_owned()),
+                ),
+            ),
+            (
+                "non-graphic secret",
+                Config::new(A.to_owned(), Some("secret with space".to_owned())),
+            ),
+            (
+                "newline secret",
+                Config::new(A.to_owned(), Some("secret\nline".to_owned())),
+            ),
+            ("no secret", Config::new(A.to_owned(), None)),
+            (
+                "blank secret",
+                Config::new(A.to_owned(), Some("   ".to_owned())),
+            ),
+        ];
+
+        for (label, config) in cases {
+            assert_eq!(
+                secrets(&fake).save(&config),
+                Err(Error::Configuration),
+                "{label}"
+            );
+            assert_eq!(fake.snapshot(), BTreeMap::new(), "{label}: nothing written");
+        }
+    }
+
+    #[test]
+    fn removing_one_clients_secret_leaves_the_other() {
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        store.save(&configuration(A, SECRET_A)).expect("save a");
+        store.save(&configuration(B, SECRET_B)).expect("save b");
+
+        store.remove(A).expect("remove a");
+
+        assert!(store.load(A).expect("load a").is_none());
+        let b = store.load(B).expect("load b").expect("still stored");
+        assert_eq!(b.client_id(), B);
+        assert_eq!(stored_secret(&fake, B).as_deref(), Some(SECRET_B));
+    }
+
+    #[test]
+    fn removing_an_absent_secret_is_not_an_error() {
+        let fake = FakeBytes::default();
+
+        secrets(&fake).remove(A).expect("idempotent removal");
+
+        assert_eq!(fake.snapshot(), BTreeMap::new());
+    }
+
+    #[test]
+    fn a_failed_removal_is_reported_and_keeps_the_secret() {
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        store.save(&configuration(A, SECRET_A)).expect("save");
+        fake.fail_deletes();
+
+        assert_eq!(store.remove(A), Err(Error::Storage));
+        assert_eq!(stored_secret(&fake, A).as_deref(), Some(SECRET_A));
+    }
+
+    #[test]
+    fn a_client_secret_never_shares_the_token_namespace() {
+        let fake = FakeBytes::default();
+        let tokens = store(&fake);
+        tokens
+            .save(&inventory(&[credential("alice@example.com", "Alice")]))
+            .expect("token save");
+        let token_bytes = fake.snapshot();
+        let store = secrets(&fake);
+
+        store
+            .save(&configuration(A, SECRET_A))
+            .expect("secret save");
+        assert_eq!(
+            fake.items_in(SERVICE),
+            BTreeSet::from([COLLECTION.to_owned()]),
+            "the secret never lands in the token service"
+        );
+
+        store.remove(A).expect("remove");
+        assert_eq!(
+            fake.snapshot(),
+            token_bytes,
+            "saving and removing a secret leaves the tokens byte for byte untouched"
+        );
+        assert_ne!(secret_service(A), SERVICE, "never the original token store");
+        assert_ne!(secret_service(A), client_service(A), "its own service");
+        assert!(
+            !SECRET_ITEM.starts_with(PRIOR_ACCOUNT_PREFIX) && SECRET_ITEM != PRIOR_SINGLE,
+            "never a token item name"
+        );
+    }
+
+    #[test]
+    fn a_secret_service_is_per_client_stable_and_hides_the_id() {
+        let service = secret_service(A);
+        assert_eq!(service, secret_service(A), "stable across restarts");
+        assert_ne!(service, secret_service(B), "one service per client");
+        assert!(
+            service.starts_with(&client_service(A)),
+            "derived from the same public client id"
+        );
+        assert!(
+            !service.contains("1234567890"),
+            "the service name does not spell the public client id"
+        );
+    }
+
+    #[test]
+    fn the_secret_store_is_a_shared_trait_object() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Secrets>();
+
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        let shared: &dyn ClientSecrets = &store;
+        assert!(shared.load(A).expect("load").is_none());
+    }
+
+    #[test]
+    fn a_noncanonical_id_addresses_no_item() {
+        let fake = FakeBytes::default();
+        let store = secrets(&fake);
+        store.save(&configuration(A, SECRET_A)).expect("save");
+        let exact = secret_item(&fake, A).expect("the exact item");
+        let noncanonical = format!("  {A}  ");
+
+        assert!(
+            store.load(&noncanonical).expect("load").is_none(),
+            "a padded id is not this client's identity"
+        );
+        store.remove(&noncanonical).expect("a no-op removal");
+
+        assert_eq!(
+            secret_item(&fake, A),
+            Some(exact),
+            "another exact item is untouched"
+        );
+    }
+
+    #[test]
+    fn a_maximum_size_credential_round_trips_within_the_read_cap() {
+        let fake = FakeBytes::default();
+        let id = format!(
+            "{}-{}.apps.googleusercontent.com",
+            "9".repeat(64),
+            "a".repeat(64)
+        );
+        let secret = "s".repeat(super::super::http::MAX_CREDENTIAL);
+
+        secrets(&fake)
+            .save(&configuration(&id, &secret))
+            .expect("save");
+
+        let payload = secret_item(&fake, &id).expect("the item");
+        assert!(
+            payload.len() <= SECRET_LIMIT,
+            "the write stays within the read cap"
+        );
+        let loaded = secrets(&fake).load(&id).expect("load").expect("a secret");
+        assert_eq!(loaded.client_id(), id);
+        assert!(loaded.has_secret());
+    }
+
+    #[test]
+    fn a_configuration_clones_without_revealing_its_secret() {
+        let original = configuration(A, SECRET_A);
+
+        let copy = original.clone();
+
+        assert_eq!(copy.client_id(), A);
+        assert!(copy.has_secret());
+        assert!(!Config::new(A.to_owned(), Some("  ".to_owned())).has_secret());
+        assert!(!Config::new(A.to_owned(), None).has_secret());
     }
 }

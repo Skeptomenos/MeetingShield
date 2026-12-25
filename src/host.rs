@@ -126,11 +126,15 @@ impl Mode {
 /// The launch mode, for Rune's `poll`, which cannot capture it.
 static MODE: OnceLock<Mode> = OnceLock::new();
 
+type TrayInstaller = fn(AppHandle<State>) -> bool;
+
 thread_local! {
     /// The running app, for the tray, the overlays and the scheduled wakes.
     static HANDLE: RefCell<Option<AppHandle<State>>> = const { RefCell::new(None) };
     /// What the host last presented, so transitions are computed once.
     static LAST: RefCell<Option<window::Shown>> = const { RefCell::new(None) };
+    static SETTINGS_REQUEST: RefCell<window::SettingsRequest> = RefCell::default();
+    static INSTALL_TRAY: std::cell::Cell<Option<TrayInstaller>> = const { std::cell::Cell::new(None) };
     static DEMO_SURFACE: std::cell::Cell<Option<Surface>> = const { std::cell::Cell::new(None) };
     static DEMO_TICK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// The pause after a wake in which a new alert stays closed.
@@ -361,8 +365,30 @@ fn demo_app(surface: Surface, scenes: &'static [Scene]) -> App<State> {
     }
 }
 
-/// The production launch: a menu-bar accessory app whose window opens from the tray.
-fn production_app(surface: Surface, scenes: &'static [Scene]) -> App<State> {
+fn request_settings(app: &AppHandle<State>) {
+    SETTINGS_REQUEST.with_borrow_mut(window::SettingsRequest::request);
+    app.wake();
+}
+
+fn accessory(app: App<State>, install: TrayInstaller) -> App<State> {
+    let handle = app.handle();
+    HANDLE.replace(Some(handle));
+    // A windowless app polls before it has a first frame. Waiting for
+    // on_ready here would leave the tray unavailable until the first open.
+    INSTALL_TRAY.set(Some(install));
+    app.chrome(settings_chrome())
+        .accessory()
+        .windowless()
+        .on_reopen(|_, _, _| {
+            // Accessory apps have no default reopen. An already visible
+            // window may still be behind another app or on a hidden desktop.
+            with_handle(request_settings);
+            true
+        })
+        .on_close(|state, _| window::close_primary(state))
+}
+
+fn production_primary(surface: Surface, scenes: &'static [Scene], state: State) -> App<State> {
     // The primary window is reserved for settings and migration. The tray owns a
     // separate transient panel, so its dimensions never leak into this window.
     let primary = if surface == Surface::Migration {
@@ -370,27 +396,20 @@ fn production_app(surface: Surface, scenes: &'static [Scene]) -> App<State> {
     } else {
         Surface::Settings
     };
-    let app = app_spec(primary, scenes).with_state(production_initial(surface));
-    let handle = app.handle();
-    let completion = handle.clone();
+    let app = app_spec(primary, scenes).with_state(state);
+    meeting_shield::settings::install_diagnostic_export(app.handle());
+    app
+}
+
+/// The production launch: a menu-bar accessory app whose window opens from the tray.
+fn production_app(surface: Surface, scenes: &'static [Scene]) -> App<State> {
+    let app = production_primary(surface, scenes, production_initial(surface));
+    let completion = app.handle();
     production::set_sync_wake(std::sync::Arc::new(move || completion.wake()));
-    HANDLE.with(|slot| *slot.borrow_mut() = Some(handle.clone()));
-    app.chrome(settings_chrome())
-        .accessory()
-        .windowless()
-        .on_ready(move |_| {
-            tray::install(handle.clone());
-            // Inventory recovery may finish before the app handle exists.
-            handle.wake();
-        })
+    accessory(app, tray::install)
         .on_power(power::hook)
         .on_clock_change(tray::clock_changed)
         .on_displays(overlays::displays_changed)
-        .on_close(|state, _| {
-            // Closing the window returns the app to its menu-bar state. It never quits, and it
-            // never dismisses a meeting that is still due.
-            state.surface = Surface::Agenda;
-        })
 }
 
 /// Rune's poll, for both launches.
@@ -515,24 +534,35 @@ fn production_poll(state: &mut State) -> bool {
 }
 
 /// Presents whatever the new state asks for, and returns true when it changed something.
-fn present(state: &State) -> bool {
-    tray::sync_label(state);
-    if state.surface != Surface::Agenda || state.browser_failure().is_some() {
-        popover::close();
+fn present(state: &mut State) -> bool {
+    if let Some(install) = INSTALL_TRAY.take()
+        && let Some(app) = handle()
+    {
+        let available = install(app);
+        SETTINGS_REQUEST.with_borrow_mut(|request| request.startup(available));
     }
+    tray::sync_label(state);
     let previous = LAST.with(|slot| *slot.borrow());
-    let next = window::desired(
+    let mut next = window::desired(
         state,
         grace_holds(state),
         previous.is_some_and(|shown| shown.alert),
     );
+    let focus = SETTINGS_REQUEST.with_borrow_mut(|request| request.apply(state, next));
+    if focus {
+        next.window = true;
+    }
+    if state.surface != Surface::Agenda || state.browser_failure().is_some() {
+        popover::close();
+    }
     let ops = window::plan(previous, next);
     LAST.with(|slot| *slot.borrow_mut() = Some(next));
-    if ops.is_empty() {
+    if ops.is_empty() && !focus {
         return false;
     }
     for op in ops {
         match op {
+            window::Op::OpenWindow if focus => {}
             window::Op::OpenWindow => with_handle(|handle| handle.open()),
             window::Op::HideWindow => with_handle(|handle| handle.hide()),
             window::Op::PresentAlert => overlays::present(next.compact),
@@ -540,6 +570,13 @@ fn present(state: &State) -> bool {
             window::Op::PresentFallback => overlays::present_strip(),
             window::Op::CloseFallback => overlays::close_strip(),
         }
+    }
+    if focus {
+        with_handle(|app| {
+            app.unhide_app();
+            app.open();
+            app.focus();
+        });
     }
     true
 }
@@ -644,6 +681,61 @@ fn arm_grace_wake(tx: &mut rune::Tx) {
 mod tests {
     use super::*;
     use meeting_shield::state::{BrowserKind, Settings};
+
+    #[test]
+    fn only_production_registers_diagnostic_export_and_only_a_click_requests_save() {
+        let surface = Surface::Settings;
+        for production in [false, true] {
+            let mut state = demo_initial(surface);
+            state.pane = meeting_shield::state::SettingsPane::General;
+            let _app = if production {
+                production_primary(Surface::Agenda, &[], state.clone())
+            } else {
+                demo_app(surface, &[])
+            };
+            let mut rt =
+                rune::Runtime::new(state, ui::app_view, (800., 2400.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.file_dialog().is_none());
+            assert!(rt.find("export-diagnostics").is_some());
+            rt.click("export-diagnostics");
+            rt.frame(0.);
+            assert!(rt.state.effects.is_empty());
+            if production {
+                assert_eq!(
+                    rt.file_dialog().map(|(kind, _)| kind),
+                    Some(rune::FileDialogKind::Save)
+                );
+                rt.resolve_file_dialog(None).unwrap();
+                rt.frame(0.);
+                assert!(rt.file_dialog().is_none());
+            } else {
+                assert!(rt.file_dialog().is_none());
+                assert!(
+                    rt.state
+                        .edit
+                        .diagnostic_export_status
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Demomodus"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windowless_first_poll_recovers_from_tray_failure_without_waiting_for_a_frame() {
+        let mut state = demo::state();
+        state.events.clear();
+        state.refresh();
+        state.surface = Surface::Agenda;
+        let app = app_spec(Surface::Settings, &[]).with_state(state.clone());
+        let _app = accessory(app, |_| false);
+        assert!(present(&mut state));
+        assert_eq!(state.surface, Surface::Settings);
+        assert!(!present(&mut state), "tray setup and focus must run once");
+        HANDLE.take();
+        LAST.take();
+    }
 
     #[test]
     fn a_replaced_or_cancelled_sound_deadline_cannot_wake_the_host() {

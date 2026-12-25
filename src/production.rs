@@ -387,6 +387,7 @@ impl Capabilities for Services {
 /// `State` is cloned for views, so the two things that must outlive one poll live here: the
 /// services and the set of reminders already posted as notifications.
 pub struct Session {
+    log_diagnostics: bool,
     /// Reminders already presented by the overlay, independent of the window beneath it.
     presented_reminders: Vec<(String, i64)>,
     sound_repeat: Option<SoundRepeat>,
@@ -422,7 +423,9 @@ impl Session {
     #[cfg(not(test))]
     pub fn system() -> Self {
         let mut session = Self::with_services(Services::system());
+        session.log_diagnostics = true;
         session.clients.factory = Some(Box::new(lifecycle::client));
+        session.clients.secrets = Some(crate::google::system_client_secrets());
         session.desktop.picker = Some(Arc::new(crate::native::desktop_json::pick));
         session
     }
@@ -430,6 +433,7 @@ impl Session {
     /// A session over injected services: the executable's wiring with the host replaced.
     pub fn with_services(services: Services) -> Self {
         Self {
+            log_diagnostics: false,
             presented_reminders: Vec::new(),
             sound_repeat: None,
             services,
@@ -579,6 +583,9 @@ impl Session {
         state.edit.single_provider = !self.clients.active();
         // The cache is filtered against the current clock, so the clock is set first.
         let loaded = self.services.store.load(&mut state);
+        if self.log_diagnostics {
+            state.diagnostics.enable_logging();
+        }
         // One gate for the whole session: a failed read blocks every later write.
         self.services.allow_writes(loaded.is_ok());
         if loaded.is_err() {
@@ -845,6 +852,9 @@ impl Session {
             }
         }
 
+        if write_attempted {
+            self.clients.settings_result(state, !write_failed);
+        }
         if write_attempted && state.warnings.persistence != write_failed {
             state.warnings.persistence = write_failed;
             repaint = true;

@@ -15,6 +15,7 @@
 pub mod agenda;
 pub mod alerts;
 pub mod demo;
+pub mod diagnostics;
 pub mod engine_adapter;
 pub mod google;
 pub mod migration;

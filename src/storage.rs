@@ -385,6 +385,8 @@ struct SettingsRecord {
     google_client_id: String,
     /// Every public desktop client, in the order the person saved them.
     google_client_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_secret_deletions: Vec<String>,
     /// Explicit account → client bindings. One account has one owner.
     google_account_clients: Vec<(String, String)>,
     /// The original unscoped store owner, when this inventory came from the single-client era.
@@ -524,6 +526,12 @@ impl From<&Settings> for SettingsRecord {
             profiles: settings.profiles.iter().map(ProfileRecord::from).collect(),
             google_client_id: settings.google_client_id.clone(),
             google_client_ids: settings.google_client_ids.clone(),
+            pending_secret_deletions: settings
+                .pending_secret_deletions
+                .iter()
+                .chain(&settings.staged_secret_imports)
+                .cloned()
+                .collect(),
             google_account_clients: settings.google_account_clients.clone(),
             legacy_google_client: settings.legacy_google_client.clone(),
             google_clients_migrated: settings.google_clients_migrated,
@@ -577,6 +585,8 @@ impl SettingsRecord {
                 .collect(),
             google_client_id: self.google_client_id.trim().to_string(),
             google_client_ids: clients.ids,
+            pending_secret_deletions: self.pending_secret_deletions,
+            staged_secret_imports: Vec::new(),
             google_account_clients: clients.bindings,
             legacy_google_client: clients.legacy,
             google_clients_migrated: true,

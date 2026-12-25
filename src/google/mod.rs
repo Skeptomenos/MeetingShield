@@ -90,6 +90,7 @@ impl Cancel {
         }
     }
 }
+#[derive(Clone)]
 pub struct Config {
     client_id: String,
     client_secret: Option<String>,
@@ -100,12 +101,52 @@ impl Config {
         &self.client_id
     }
 
+    /// Whether this configuration carries a desktop client secret.
+    ///
+    /// A question, not a getter: the secret itself is read only by the transport that sends
+    /// it and by [`ClientSecrets`], which stores it. No caller can copy it out.
+    pub(crate) fn has_secret(&self) -> bool {
+        self.client_secret
+            .as_deref()
+            .is_some_and(|secret| !secret.trim().is_empty())
+    }
+
     pub fn new(client_id: String, client_secret: Option<String>) -> Self {
         Self {
             client_id: client_id.trim().into(),
             client_secret: client_secret.filter(|s| !s.trim().is_empty()),
         }
     }
+}
+
+/// The stored desktop client secrets of this build, one per public client id.
+///
+/// A secret is addressed by its client id alone: it is read, replaced and removed in that
+/// client's own namespace, and nothing here can enumerate another client's secret. The
+/// trait deliberately has no getter for the secret: [`Config::has_secret`] is the whole
+/// public surface, and only the transport reads the value it sends.
+///
+/// Every method fails closed. A read that cannot be completed, a payload that cannot be
+/// decoded, and a payload filed under another client id are [`Error::Storage`]; a value the
+/// import path would refuse is [`Error::Configuration`] and is never written. Only a
+/// canonical client id addresses an item, so an id the import path would refuse reads nothing
+/// and removes nothing. No error carries a secret, and nothing here logs.
+pub(crate) trait ClientSecrets: Send + Sync {
+    /// The secret of one client, or `None` when that client has none stored.
+    fn load(&self, id: &str) -> Result<Option<Config>, Error>;
+    /// Store or rotate the secret of the client named by `config`.
+    fn save(&self, config: &Config) -> Result<(), Error>;
+    /// Remove the secret of one client. Removing an absent secret is not an error.
+    fn remove(&self, id: &str) -> Result<(), Error>;
+}
+
+/// The system Keychain as this build's desktop client secret store.
+///
+/// Only shipped builds reach a Keychain; every test injects its own bytes, so no test reads,
+/// writes or deletes a real item.
+#[cfg(not(test))]
+pub(crate) fn system_client_secrets() -> Arc<dyn ClientSecrets> {
+    Arc::new(store::Secrets::system())
 }
 
 /// Which client owns which Google identity, for the whole process.
@@ -674,6 +715,19 @@ impl Provider for Google {
             .collect()
     }
 }
+fn access_failure(error: Error) -> Failure {
+    match error {
+        Error::Configuration => Failure::Configuration,
+        Error::Reconnect | Error::Denied => Failure::Reconnect,
+        Error::Storage => Failure::Storage,
+        Error::Timeout => Failure::Timeout,
+        Error::Network => Failure::Network,
+        Error::InvalidResponse => Failure::InvalidResponse,
+        Error::Conflict | Error::AccountMismatch => Failure::Conflict,
+        Error::Busy | Error::Cancelled | Error::Browser | Error::Callback => Failure::Unavailable,
+    }
+}
+
 impl Transport for Google {
     fn get(&mut self, req: &Request) -> Result<String, Failure> {
         let id = &req.account;
@@ -682,27 +736,25 @@ impl Transport for Google {
         if !self.serves(id) {
             return Err(Failure::Unavailable);
         }
-        let (mut access, revision) = self.access(id, None).map_err(|_| Failure::Unavailable)?;
+        let (mut access, revision) = self.access(id, None).map_err(access_failure)?;
         for attempt in 0..2 {
             let result = self.0.api.get(&access, &req.url);
             {
-                let mut state = self.state().map_err(|_| Failure::Unavailable)?;
-                state
-                    .verify(id, revision)
-                    .map_err(|_| Failure::Unavailable)?;
+                let mut state = self.state().map_err(access_failure)?;
+                state.verify(id, revision).map_err(access_failure)?;
                 match result {
                     Ok(body) => return Ok(body),
                     Err(ReadError::Failed(f)) => return Err(f),
                     Err(ReadError::Unauthorized) if attempt == 1 => {
                         state.reconnect.insert(id.clone());
-                        return Err(Failure::Unavailable);
+                        return Err(Failure::Reconnect);
                     }
                     Err(ReadError::Unauthorized) => {}
                 }
             }
             access = self
                 .access(id, Some((&access, revision)))
-                .map_err(|_| Failure::Unavailable)?
+                .map_err(access_failure)?
                 .0;
         }
         Err(Failure::Unavailable)

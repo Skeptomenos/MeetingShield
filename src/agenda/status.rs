@@ -3,12 +3,10 @@
 //! The agenda has exactly one status control. It appears only while something needs attention:
 //! an unhealthy protection level, a stale or incomplete calendar, a warning, a failed launch or
 //! presentation mode. Opening it shows every risk in German with the remedy that fits. The
-//! panel reproduces the health block the agenda used to show: the same copy control, the same
-//! refresh, reconnect and settings actions, the same warning and coverage semantics.
+//! diagnosis link opens the anonymous export in Allgemein. Saving requires a separate press.
 //!
 //! The panel reads [`State`] only. Its controls dispatch through [`Action`], so it can never
-//! refresh, reconnect or relaunch on its own. The producer's diagnostic strings stay intact
-//! for copying; the disclosure translates the known messages for display.
+//! refresh, reconnect or relaunch on its own.
 
 use rune::tok::{motion, type_};
 use rune::{El, Icon, TextStyle, col, el, icon, row, text};
@@ -31,11 +29,6 @@ const BELL_OFF: Icon = Icon {
     name: "status-bell-off",
     view: 24.0,
     body: r#"<path d="M7 9a5 5 0 0 1 8.6-3.5M18 10.5V16l1.6 2.2H8.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 10.5v5.5L3.6 18.2h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="m3 3 18 18" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
-};
-const COPY: Icon = Icon {
-    name: "status-copy",
-    view: 24.0,
-    body: r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M15 9V5.5A1.5 1.5 0 0 0 13.5 4H5.5A1.5 1.5 0 0 0 4 5.5v8A1.5 1.5 0 0 0 5.5 15H9" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -184,7 +177,10 @@ pub(super) fn details(state: &State) -> El {
     // The old block claimed coverage only when the day was verified or nothing was connected.
     // Anything else is named by the risk lines below, so the panel never claims more than it knows.
     if state.health.level == HealthLevel::Unavailable {
-        panel = panel.child(ui::caption(&t, german(&state.health.coverage)));
+        panel = panel.child(ui::caption(
+            &t,
+            super::german_status(&state.health.coverage),
+        ));
     } else if coverage.verified(day) {
         let count = state
             .agenda()
@@ -210,7 +206,7 @@ pub(super) fn details(state: &State) -> El {
             .health
             .schedule
             .split_inclusive(". ")
-            .map(|part| german(part.trim()))
+            .map(|part| super::german_status(part.trim()))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -234,29 +230,39 @@ fn heading(state: &State, t: &ui::Tok) -> El {
         .w_full()
         .items_center()
         .child(
-            text(german(&state.health.title))
+            text(super::german_status(&state.health.title))
                 .font(TextStyle::new(12.0, 500.0))
                 .color(t.text)
                 .wrap(),
         )
         .child(el().grow(1.0))
-        .child(copy_button(t))
+        .child(diagnostics_button(t))
 }
 
-fn copy_button(t: &ui::Tok) -> El {
-    el().key("health-copy")
+fn diagnostics_button(t: &ui::Tok) -> El {
+    const LABEL: &str = "Diagnoseexport in den Einstellungen öffnen";
+    el().key("health-diagnostics")
         .role("button")
-        .label("Schutzdetails kopieren")
-        .help("Schutzdetails kopieren")
+        .label(LABEL)
+        .help(LABEL)
         .focusable(true)
         .tab_always(true)
         .press_on_return()
-        .size(22.0, 22.0)
+        .h(22.0)
+        .px(3.0)
         .center()
         .radius(5.0)
         .motion(motion::SNAPPY)
-        .on_press(ui::on(Action::CopyHealthSummary))
-        .child(icon(&COPY, 12.0).color(t.text2))
+        .on_press(|state: &mut State| {
+            state.dispatch(Action::SelectPane(crate::state::SettingsPane::General));
+            state.dispatch(Action::OpenSettings);
+        })
+        .child(
+            text("Diagnoseexport …")
+                .font(type_::LABEL)
+                .color(t.accent)
+                .a11y_hidden(),
+        )
 }
 
 /// One German line per raised risk, in the order the person should read them.
@@ -290,7 +296,18 @@ fn risk_lines(state: &State, t: &ui::Tok) -> Vec<El> {
     if risk.error
         && let Some(message) = &state.warnings.status
     {
-        lines.push(warning_line(t, "status-error", message, &WARNING));
+        let line = status_text(message);
+        lines.push(warning_line(t, "status-error", &line, &WARNING));
+        // An account's own diagnosis belongs in Settings, where its state and remedy live.
+        // The panel names the problem once and offers that route instead of repeating details.
+        if settings_remedy(message) {
+            lines.push(text_action(
+                t,
+                "status-error-settings",
+                "Konten in den Einstellungen prüfen",
+                Action::PerformHealth(HealthAction::OpenSettings),
+            ));
+        }
     }
     if risk.cache {
         lines.push(warning_line(
@@ -361,7 +378,7 @@ fn warning_line(t: &ui::Tok, key: &str, message: &str, def: &'static Icon) -> El
         .gap(5.0)
         .child(icon(def, 12.0).color(t.warning))
         .child(
-            text(german(message))
+            text(super::german_status(message))
                 .min_w(0.)
                 .grow(1.)
                 .font(type_::LABEL)
@@ -370,9 +387,59 @@ fn warning_line(t: &ui::Tok, key: &str, message: &str, def: &'static Icon) -> El
         )
 }
 
+// ---------------------------------------------------------------------------------------------
+// Producer status copy
+// ---------------------------------------------------------------------------------------------
+
+/// The producer's one line for a lapsed sign-in. Every client reports it the same way.
+const AUTHORIZATION_REQUIRED: &str = "Google Calendar needs authorization. Reconnect in Settings.";
+
+/// The tail of the producer's line when several accounts failed, with the count in front.
+const FAILED_ACCOUNTS_SUFFIX: &str =
+    " calendar accounts could not be refreshed. Saved meetings are shown where available.";
+
+/// The number of failed accounts in the producer's shared status line, when it is that line.
+pub(crate) fn failed_accounts(message: &str) -> Option<usize> {
+    message
+        .strip_suffix(FAILED_ACCOUNTS_SUFFIX)
+        .and_then(|count| count.parse().ok())
+}
+
+/// The German status line for a producer status.
+///
+/// The counted account line is built rather than tabled, so the number survives in German.
+/// Any other status keeps the agenda's existing behaviour: a known message is translated and
+/// an unknown one stays visible, because it is the person's own screen, not a log.
+fn status_text(message: &str) -> String {
+    let Some(count) = failed_accounts(message) else {
+        return super::german_status(message).to_string();
+    };
+    let failed = match count {
+        1 => "Ein Kalenderkonto konnte nicht aktualisiert werden".to_string(),
+        count => format!("{count} Kalenderkonten konnten nicht aktualisiert werden"),
+    };
+    format!("{failed}. Gespeicherte Termine werden angezeigt, falls vorhanden.")
+}
+
+/// Whether only Settings can resolve this status.
+///
+/// A lapsed sign-in and failed accounts are fixed per account, so the panel offers the route
+/// and never repeats the account's own diagnosis.
+fn settings_remedy(message: &str) -> bool {
+    message == AUTHORIZATION_REQUIRED
+        || message == "A calendar refresh failed. Saved meetings are shown where available."
+        || failed_accounts(message).is_some()
+}
+
 // Keep unrecognised diagnostics visible, including the original cause of a failed launch.
-fn german(message: &str) -> &str {
+//
+// The agenda publishes this table as [`crate::agenda::german_status`], so Settings shows the
+// same German copy for the same producer warnings instead of keeping a second table.
+pub(crate) fn german(message: &str) -> &str {
     match message {
+        AUTHORIZATION_REQUIRED => {
+            "Google Kalender benötigt eine neue Anmeldung. Verbinde das Konto in den Einstellungen erneut."
+        }
         "Calendar not connected" => "Kein Kalender verbunden",
         "No calendar account is connected." => "Es ist kein Kalenderkonto verbunden.",
         "Meeting Shield cannot remind you about meetings until an account is connected." => {
@@ -567,7 +634,7 @@ fn text_action(t: &ui::Tok, key: &str, label: &str, action: Action) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{Effect, FallbackState};
+    use crate::state::{Effect, FallbackState, SettingsPane, Surface};
     use rune::{Env, Runtime};
 
     /// The demo with a healthy, fresh, fully covered agenda.
@@ -642,7 +709,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("status-warning").is_none());
         assert!(
-            rt.find("health-copy").is_some(),
+            rt.find("health-diagnostics").is_some(),
             "the panel still explains itself"
         );
         assert!(rt.find("health-refresh").is_some());
@@ -746,20 +813,13 @@ mod tests {
     fn the_panel_keeps_its_health_controls() {
         let mut rt = panel(fresh());
         rt.frame(0.0);
-        for key in ["health-copy", "health-refresh", "health-open-settings"] {
+        for key in [
+            "health-diagnostics",
+            "health-refresh",
+            "health-open-settings",
+        ] {
             assert!(rt.find(key).is_some(), "{key} stays reachable");
         }
-
-        rt.click("health-copy");
-        rt.frame(crate::testkit::FRAME);
-        assert!(
-            rt.state
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::CopyToClipboard(_))),
-            "copy keeps working"
-        );
-        rt.state.effects.clear();
 
         rt.click("health-refresh");
         rt.frame(crate::testkit::FRAME);
@@ -890,6 +950,91 @@ mod tests {
             rt.state.last_action(),
             Some(&Action::RetryBrowserAt(instance))
         );
+    }
+
+    #[test]
+    fn settings_reuses_the_agenda_german_copy() {
+        // Settings shows the same producer warnings as the agenda. It must not keep a second
+        // translation table, so the agenda publishes this one.
+        assert_eq!(
+            crate::agenda::german_status(
+                "Notifications are off, so reminders only appear in the app."
+            ),
+            "Mitteilungen sind aus. Erinnerungen erscheinen nur in der App."
+        );
+        assert_eq!(
+            crate::agenda::german_status(
+                "Google Calendar needs authorization. Reconnect in Settings."
+            ),
+            "Google Kalender benötigt eine neue Anmeldung. Verbinde das Konto in den Einstellungen erneut."
+        );
+    }
+
+    #[test]
+    fn a_lapsed_sign_in_is_german_and_routed_to_settings() {
+        let mut state = fresh();
+        state.warnings.status =
+            Some("Google Calendar needs authorization. Reconnect in Settings.".into());
+        let mut rt = panel(state);
+        rt.frame(0.0);
+        let shown = texts(&rt).join(" ");
+        assert!(
+            !shown.contains("authorization") && !shown.contains("Reconnect"),
+            "the panel repeats no English producer status: {shown}"
+        );
+        assert!(
+            shown.contains("Anmeldung"),
+            "the panel names the lapsed sign-in in German: {shown}"
+        );
+        assert!(
+            rt.find("status-error-settings").is_some(),
+            "account problems are fixed in Settings, not in the panel"
+        );
+
+        rt.click("status-error-settings");
+        rt.frame(crate::testkit::FRAME);
+        assert_eq!(rt.state.surface, Surface::Settings);
+        assert_eq!(rt.state.pane, SettingsPane::Calendars);
+    }
+
+    #[test]
+    fn failed_accounts_are_counted_in_german_and_routed_to_settings() {
+        let mut state = fresh();
+        state.warnings.status = Some(
+            "2 calendar accounts could not be refreshed. Saved meetings are shown where available."
+                .into(),
+        );
+        let mut rt = panel(state);
+        rt.frame(0.0);
+        let shown = texts(&rt).join(" ");
+        assert!(
+            shown.contains("2 Kalenderkonten konnten nicht aktualisiert werden"),
+            "the count survives in German: {shown}"
+        );
+        assert!(
+            !shown.contains("calendar accounts"),
+            "no generic English banner: {shown}"
+        );
+        assert!(rt.find("status-error-settings").is_some());
+    }
+
+    #[test]
+    fn diagnosis_opens_general_without_copying_or_starting_a_save() {
+        let mut rt = panel(fresh());
+        rt.frame(0.0);
+        assert!(rt.find("health-copy").is_none());
+        crate::testkit::press_role(
+            &mut rt,
+            "button",
+            "Diagnoseexport in den Einstellungen öffnen",
+        );
+        rt.frame(crate::testkit::FRAME);
+        assert_eq!(rt.state.pane, crate::state::SettingsPane::General);
+        assert_eq!(
+            rt.state.effects,
+            vec![Effect::Show(crate::state::Surface::Settings)]
+        );
+        assert!(rt.file_dialog().is_none());
     }
 
     /// Make the demo's next launch fail, as the native layer reports it.
