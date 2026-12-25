@@ -268,10 +268,7 @@ fn fullscreen_demo(
         changed
     });
     let app = spec.with_state(demo::timeline());
-    Some(
-        rune::WindowSpec::from_app("alert", app)
-            .options(rune::WindowOptions::overlay(display).click_through(false)),
-    )
+    Some(rune::WindowSpec::from_app("alert", app).options(overlays::alert_options(display)))
 }
 
 fn fullscreen_key(state: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {

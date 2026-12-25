@@ -23,6 +23,16 @@ Before claiming completion, answer yes to all applicable checks:
 
 If any answer is no, say exactly what was not verified and why.
 
+## Regression evidence and quality gates
+
+Reproduce the defect with a failing test before the fix. For immediate data harm or a blocked pipeline, contain it first and document the exception. Record the failing assertion and command, the cause, the smallest fix, the sibling paths searched and why existing checks missed it. Prefer types that rule out the invalid state. Otherwise guard the whole defect class and keep the specific regression. A test added later cannot establish red-first order.
+
+For visual changes, capture the same synthetic scene and viewport before and after. Label the build, surface and size. Check clipping, contrast, focus and control placement. Exercise the action separately: a screenshot cannot establish its effect.
+
+- Rust: `script/test_rust_quality.sh` challenges the restrictions with forbidden operations and hidden lint overrides. Require the exact picker exception or remove it with its allowance. Check inactive source as well as compiled targets.
+- Swift: `script/swift_quality.swift` checks forced unwraps, casts and tries in `Sources/` by path, scope and expression. The exception list may only shrink. Reject additions, substitutions, duplicates and stale entries. Remove an allowance with its last matching use.
+- Runtime: queue Join and Reopen, then change or expire the occurrence before dispatch. Assert no browser call or acknowledgement. Pair a successful refresh with failed inventory recovery. Verify incomplete coverage remains visible and paused accounts cannot supply protection for active ones.
+
 ## Required Verification By Change Type
 
 | Change | Required verification |

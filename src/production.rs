@@ -528,9 +528,10 @@ impl Session {
     }
 
     /// What the runtime knows about its own ability to protect.
-    fn signals(&self, now: i64) -> Signals {
+    fn signals(&self, state: &State) -> Signals {
+        let now = state.now.timestamp();
         if self.clients.active() {
-            let outlook = self.clients.outlook(now);
+            let outlook = self.clients.outlook(state);
             return Signals {
                 incomplete_coverage: outlook.incomplete_coverage,
                 notifications_allowed: self.services.notification_permission().is_allowed(),
@@ -600,7 +601,7 @@ impl Session {
         // coordinator only after that read succeeds.
         self.clients.start(&mut state);
         state.refresh();
-        state.health = health(&state, self.signals(state.now.timestamp()));
+        state.health = health(&state, self.signals(&state));
         // The Swift controller asks for notification authorization once at launch.
         self.services.begin_authorization();
         present(&mut state);
@@ -920,7 +921,7 @@ impl Session {
 
         // The protection block follows what is actually true now: a denied permission, a
         // failed write, a paused account or cached data must never read as healthy.
-        let next = health(state, self.signals(state.now.timestamp()));
+        let next = health(state, self.signals(state));
         if health_differs(&state.health, &next) {
             state.health = next;
             repaint = true;
@@ -1123,14 +1124,15 @@ fn health(state: &State, signals: Signals) -> Health {
         };
     }
 
-    let alerting = state
-        .calendars
-        .iter()
-        .filter(|calendar| {
-            calendar.selected && calendar.alert_enabled && calendar.access != CalendarAccess::None
-        })
-        .count();
-    if alerting == 0 {
+    let alerting = state.calendars.iter().any(|calendar| {
+        calendar.selected
+            && calendar.alert_enabled
+            && calendar.access != CalendarAccess::None
+            && state
+                .account(&calendar.account_id)
+                .is_some_and(|a| a.enabled)
+    });
+    if !alerting {
         return Health {
             level: HealthLevel::Unavailable,
             title: "Alerts are off".to_string(),

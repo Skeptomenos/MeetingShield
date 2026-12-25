@@ -621,15 +621,14 @@ fn alert_actions(state: &State, reminder: &Reminder) -> El {
         t.accent = t.success;
     }
     let event = &reminder.event;
-    let can_snooze = state.can_snooze(reminder);
+    let delay_seconds = state.snooze_delay(reminder, state.settings.default_snooze);
 
     let join_label = if event.has_link() {
         "Beitreten"
     } else {
         "Termin öffnen"
     };
-    let safe_seconds = (event.start - state.now).num_seconds() - 10;
-    let seconds = state.settings.default_snooze.min(safe_seconds);
+    let seconds = delay_seconds.unwrap_or_default();
     let delay = if seconds % 60 == 0 {
         format!("{} Min.", seconds / 60)
     } else {
@@ -643,7 +642,7 @@ fn alert_actions(state: &State, reminder: &Reminder) -> El {
     } else {
         Action::Snooze(None)
     };
-    let can_snooze = can_snooze && seconds > 0;
+    let can_snooze = delay_seconds.is_some();
     let mut snooze_button = row()
         .key("alert-snooze")
         .role("button")

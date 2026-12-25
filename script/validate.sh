@@ -39,9 +39,14 @@ fi
 
 stage "Rust format and lint regression tests"
 bash "$ROOT_DIR/script/test_validation_runtime.sh" || fail "runtime selection regression"
+bash "$ROOT_DIR/script/test_rune_app.sh" || fail "Rune packaging regression"
 cargo fmt --manifest-path "$ROOT_DIR/engine/Cargo.toml" --check || fail "engine formatting"
 cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --check || fail "app formatting"
 bash "$ROOT_DIR/script/test_rust_quality.sh" || fail "Rust lint regression tests"
+
+stage "Swift production restrictions"
+SWIFT_HOST="$(dirname "$(xcrun -f swiftc)")/../lib/swift/host"
+(cd "$ROOT_DIR" && swift -I "$SWIFT_HOST" -L "$SWIFT_HOST" script/swift_quality.swift) || fail "Swift forced operations"
 
 stage "Rust engine"
 # The standalone library ignores Cargo.lock. Resolve it once before locked linting.

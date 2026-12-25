@@ -945,6 +945,8 @@ pub(super) struct Combined {
 
 struct Client {
     runtime: Runtime,
+    /// Only the retirement check may consume completions until the old worker is idle.
+    draining: bool,
     /// The accounts routed to this client at the last turn.
     scope: BTreeSet<String>,
     /// Every account ever routed to this client, so a removal can still find its rows
@@ -1006,6 +1008,7 @@ impl Combined {
             client,
             Client {
                 runtime,
+                draining: false,
                 scope: BTreeSet::new(),
                 known: BTreeSet::new(),
             },
@@ -1032,7 +1035,10 @@ impl Combined {
     /// finished and its payload can no longer commit.
     pub(super) fn drained(&mut self, client: &str) -> bool {
         match self.clients.get_mut(client) {
-            Some(entry) => entry.runtime.drained(),
+            Some(entry) => {
+                entry.draining = !entry.runtime.drained();
+                !entry.draining
+            }
             None => true,
         }
     }
@@ -1112,6 +1118,7 @@ impl Combined {
             runtime,
             scope,
             known,
+            ..
         } = entry;
         if let Some(preserved) = &mut self.preserved {
             for (account, snapshot) in runtime.cache().iter() {
@@ -1132,7 +1139,7 @@ impl Combined {
     /// Asks every client for a refresh with the bindings that are true now.
     pub(super) fn request(&mut self, state: &State) {
         self.route(state);
-        for entry in self.clients.values_mut() {
+        for entry in self.clients.values_mut().filter(|entry| !entry.draining) {
             entry.runtime.request(state);
         }
     }
@@ -1144,7 +1151,7 @@ impl Combined {
     /// client that is not attached is a no-op; the caller re-inserts it first.
     pub(super) fn request_client(&mut self, client: &str, state: &State) {
         let scope = scope_for(state, client);
-        let Some(entry) = self.clients.get_mut(client) else {
+        let Some(entry) = self.clients.get_mut(client).filter(|entry| !entry.draining) else {
             return;
         };
         entry.runtime.set_scope(scope.clone());
@@ -1158,7 +1165,7 @@ impl Combined {
     pub(super) fn poll(&mut self, state: &mut State, writes_allowed: bool) -> bool {
         self.writes_allowed = writes_allowed;
         self.route(state);
-        for entry in self.clients.values_mut() {
+        for entry in self.clients.values_mut().filter(|entry| !entry.draining) {
             entry.runtime.pump(state);
             if entry.runtime.take_cache_dirty() {
                 self.dirty = true;
@@ -1175,6 +1182,7 @@ impl Combined {
     pub(super) fn next_refresh_at(&self) -> Option<i64> {
         self.clients
             .values()
+            .filter(|entry| !entry.draining)
             .filter_map(|entry| entry.runtime.next_refresh_at())
             .min()
     }

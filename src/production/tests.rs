@@ -674,6 +674,19 @@ fn incomplete_selected_calendar_coverage_is_never_healthy() {
 }
 
 #[test]
+fn alerts_on_only_a_paused_account_cannot_protect_an_active_account() {
+    let mut state = seed();
+    state.accounts[0].enabled = false;
+    for calendar in &mut state.calendars {
+        calendar.alert_enabled = calendar.account_id == state.accounts[0].id;
+    }
+    let harness = Harness::new("paused-only-alerts");
+    let status = super::health(&state, harness.session.signals(&state));
+    assert_eq!(status.level, HealthLevel::Unavailable);
+    assert_eq!(status.title, "Alerts are off");
+}
+
+#[test]
 fn one_paused_account_reads_as_partly_protected() {
     let mut partially_paused = seed();
     partially_paused.accounts[0].enabled = false;

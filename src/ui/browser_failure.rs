@@ -180,7 +180,7 @@ mod tests {
                 assert_eq!(event_id, &original);
                 assert!(!urgent);
                 assert_eq!(
-                    matches!(intent, LaunchIntent::Agenda),
+                    matches!(intent, LaunchIntent::AgendaAt(_)),
                     surface == Surface::Agenda
                 );
                 if key == "browser-system-once" {

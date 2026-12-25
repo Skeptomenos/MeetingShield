@@ -87,7 +87,7 @@ struct GoogleCalendarMapper: Sendable {
             iCalUID: event.iCalUID,
             recurringEventID: event.recurringEventID,
             originalStartDate: parseDateTime(event.originalStartTime)?.date,
-            title: event.summary?.isEmpty == false ? event.summary! : "Untitled event",
+            title: event.summary.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled event",
             startDate: start.date,
             endDate: end.date,
             timeZoneIdentifier: start.timeZone ?? end.timeZone,

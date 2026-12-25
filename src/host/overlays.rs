@@ -175,13 +175,40 @@ fn request_alert_close(state: &mut State, tx: &mut Tx) -> rune::CloseResponse {
     rune::CloseResponse::Defer
 }
 
-pub(super) fn alert_spec(index: usize, compact: bool) -> SharedWindowSpec<State> {
+// NSWindow.CollectionBehavior: canJoinAllSpaces, stationary, fullScreenAuxiliary.
+const SHARED_SPACES: usize = 1 | 16 | 256;
+const IGNORES_CYCLE: usize = 64;
+
+pub(super) fn alert_options(display: &Display) -> WindowOptions {
+    WindowOptions::overlay(display)
+        .click_through(false)
+        .macos(|mac| {
+            mac.level(fallback::LEVEL_ALERT)
+                .collection_behavior(SHARED_SPACES | IGNORES_CYCLE)
+        })
+}
+
+pub(super) fn alert_spec(
+    index: usize,
+    display: &Display,
+    compact: bool,
+) -> SharedWindowSpec<State> {
+    let mut options = alert_options(display);
+    if compact {
+        let scale = display.scale.max(1.);
+        let width = ((f64::from(size::COMPACT.0) * scale).round() as u32).min(display.size.0);
+        let height = ((f64::from(size::COMPACT.1) * scale).round() as u32).min(display.size.1);
+        let x = display.position.0 + ((display.size.0 - width) / 2) as i32;
+        let y = display.position.1 + ((display.size.1 - height) / 2) as i32;
+        options = options.position((x, y)).physical_size((width, height));
+    }
     SharedWindowSpec::new(
         format!("{ALERT_KEY}-{index}"),
         super::window_title(Surface::Alert),
         if compact { size::COMPACT } else { size::ALERT },
         alert_view,
     )
+    .options(options)
     .on_key(alert_key)
     .on_close_request(request_alert_close)
 }
@@ -202,18 +229,7 @@ pub fn present(compact: bool) {
         return;
     }
     for (index, display) in screens.iter().enumerate() {
-        let mut spec = alert_spec(index, compact);
-        // Full-screen over this display, interactive: an alert nobody can click is not an alert.
-        spec.options = WindowOptions::overlay(display).click_through(false);
-        if compact {
-            let scale = display.scale.max(1.);
-            let width = ((f64::from(size::COMPACT.0) * scale).round() as u32).min(display.size.0);
-            let height = ((f64::from(size::COMPACT.1) * scale).round() as u32).min(display.size.1);
-            let x = display.position.0 + ((display.size.0 - width) / 2) as i32;
-            let y = display.position.1 + ((display.size.1 - height) / 2) as i32;
-            spec.options = spec.options.position((x, y)).physical_size((width, height));
-        }
-        let window = app.open_shared_window(spec);
+        let window = app.open_shared_window(alert_spec(index, display, compact));
         WINDOWS.with(|windows| windows.borrow_mut().push(window));
     }
     ALERT_UP.with(|up| up.set(true));
@@ -278,7 +294,10 @@ pub(super) fn strip_spec(display: &Display) -> SharedWindowSpec<State> {
             .click_through(false)
             .position(position)
             .physical_size(size)
-            .macos(|mac| mac.level(fallback::LEVEL_ABOVE_ALERTS)),
+            .macos(|mac| {
+                mac.level(fallback::LEVEL_ABOVE_ALERTS)
+                    .collection_behavior(SHARED_SPACES)
+            }),
     )
 }
 
@@ -299,7 +318,7 @@ mod tests {
     #[test]
     fn replacing_an_overlay_never_requests_dismissal() {
         for compact in [false, true] {
-            let spec = alert_spec(0, compact);
+            let spec = alert_spec(0, &display(Some(1), true), compact);
             let mut state = meeting_shield::demo::state();
             let due = state.derived.due.clone();
             let mut tx = Tx::default();
@@ -326,6 +345,23 @@ mod tests {
             scale: 2.0,
             primary,
         }
+    }
+
+    #[test]
+    fn shields_and_strip_keep_their_native_order_across_spaces() {
+        let screen = display(Some(1), true);
+        for compact in [false, true] {
+            let spec = alert_spec(0, &screen, compact);
+            assert_eq!(spec.macos_window.level, Some(1000));
+            assert_eq!(
+                spec.macos_window.collection_behavior,
+                Some(1 | 16 | 64 | 256)
+            );
+            assert!(!spec.options.click_through);
+        }
+        let strip = strip_spec(&screen);
+        assert_eq!(strip.macos_window.level, Some(1001));
+        assert_eq!(strip.macos_window.collection_behavior, Some(1 | 16 | 256));
     }
 
     #[test]

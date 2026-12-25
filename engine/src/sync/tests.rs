@@ -3,6 +3,40 @@ use crate::Preferences;
 
 const NOW: i64 = 1_800_000_000;
 
+#[test]
+fn an_empty_catalogue_cannot_certify_coverage_or_erase_a_prior_fetch() {
+    struct Empty;
+    impl Transport for Empty {
+        fn get(&mut self, _: &Request) -> Result<String, Failure> {
+            Ok(r#"{"items":[]}"#.into())
+        }
+    }
+    let mut coordinator = Coordinator::default();
+    let accounts = &accounts()[..1];
+    for (offset, transport) in [
+        (0, &mut Empty as &mut dyn Transport),
+        (1, &mut Synthetic::default()),
+        (2, &mut Empty),
+    ] {
+        let now = NOW + offset;
+        let job = coordinator
+            .request(accounts, &Preferences::default(), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coordinator.finish(job.run(transport), now).disposition,
+            Disposition::Applied
+        );
+        let view = coordinator.view(now);
+        assert_eq!(view.degraded(), offset != 1);
+        assert_eq!(view.events.len(), usize::from(offset > 0));
+        assert_eq!(
+            view.accounts["one"].fetched_at,
+            (offset > 0).then_some(NOW + 1)
+        );
+    }
+}
+
 struct Expanded {
     reverse: bool,
     role: &'static str,

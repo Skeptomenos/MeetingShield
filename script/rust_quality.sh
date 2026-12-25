@@ -18,6 +18,7 @@ FORBID=(
   -F clippy::unwrap_used
   -F clippy::expect_used
   -F clippy::panic
+  -F clippy::unreachable
   -F clippy::todo
   -F clippy::unimplemented
   -F clippy::dbg_macro
@@ -25,3 +26,4 @@ FORBID=(
 
 echo "==> Rust production restrictions: $1"
 cargo clippy --locked --manifest-path "$1" -- -D warnings "${FORBID[@]}"
+python3 -B "$(dirname "${BASH_SOURCE[0]}")/check_rust_exceptions.py" "$1"

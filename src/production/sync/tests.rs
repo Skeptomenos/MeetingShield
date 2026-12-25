@@ -2095,6 +2095,37 @@ fn a_failed_client_keeps_its_saved_meetings_while_the_other_stays_fresh() {
 }
 
 #[test]
+fn draining_a_held_fetch_never_enqueues_replacement_work() {
+    let mut two = setup(one_client_world(BETA, "shared-beta"));
+    let gate = closed_gate();
+    two.gate = Some(Arc::clone(&gate));
+    let mut h = combined_with(TempRoot::new("sync-draining"), vec![(CLIENT_TWO, two)]);
+    let (wake, ready) = std::sync::mpsc::channel();
+    h.combined.set_wake(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let mut state = combined_state(NOW);
+    h.combined.request(&state);
+    assert!(!h.combined.drained(CLIENT_TWO));
+    h.combined.poll(&mut state, true);
+    let after_poll = h.runtime_mut(CLIENT_TWO).pending();
+    h.combined.request(&state);
+    h.combined.request_client(CLIENT_TWO, &state);
+    let after_requests = h.runtime_mut(CLIENT_TWO).pending();
+    open(&gate);
+    assert_eq!((after_poll, after_requests), (1, 1));
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(h.combined.drained(CLIENT_TWO));
+    assert!(state.events.iter().all(|event| event.account_id != BETA));
+    // A refused replacement keeps the old runtime. Its next poll must resume.
+    h.combined.poll(&mut state, true);
+    h.combined.settle(&mut state);
+    assert!(!event_of(&state, BETA).from_cache);
+}
+
+#[test]
 fn a_held_client_cannot_block_another_clients_result() {
     let one = setup(one_client_world(ALPHA, "shared-alpha"));
     let mut two = setup(one_client_world(BETA, "shared-beta"));

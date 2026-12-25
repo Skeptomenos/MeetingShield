@@ -405,8 +405,7 @@ impl Driver {
             let displays = rune::displays();
             let display = overlays::strip_display(&displays).ok_or("no display")?;
             if desired.alert && self.alert.is_none() {
-                let mut spec = overlays::alert_spec(0, false);
-                spec.options = rune::WindowOptions::overlay(display).click_through(false);
+                let mut spec = overlays::alert_spec(0, display, false);
                 spec.on_key_capture = Some(escape);
                 spec.view = |state, _| {
                     LATER_DRAWN.set(state.alerting().iter().any(|e| e.id == LATER));

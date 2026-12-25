@@ -101,7 +101,11 @@ impl Job {
     pub fn run(self, transport: &mut dyn Transport) -> Completed {
         let mut results = BTreeMap::new();
         for account in self.inputs.accounts.values() {
-            let result = google::calendars(transport, account).map(|calendars| {
+            let result = google::calendars(transport, account).and_then(|calendars| {
+                // No catalogue is not evidence that the person deselected every calendar.
+                if calendars.is_empty() {
+                    return Err(Failure::InvalidResponse);
+                }
                 let events = calendars
                     .iter()
                     .filter(|calendar| self.inputs.selected(calendar))
@@ -109,7 +113,7 @@ impl Job {
                         events.extend(google::events(transport, calendar, self.window)?);
                         Ok(events)
                     });
-                Fetch { calendars, events }
+                Ok(Fetch { calendars, events })
             });
             results.insert(account.id.clone(), result);
         }
@@ -403,7 +407,7 @@ impl Coordinator {
                     .any(|key| key.starts_with(&prefix) && !selected.contains(key))
             });
             let coverage_complete = !unresolved
-                && stored.is_some()
+                && stored.is_some_and(|snapshot| !snapshot.calendars.is_empty())
                 && (selected.is_empty()
                     || usable
                         .as_ref()

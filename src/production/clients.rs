@@ -124,6 +124,8 @@ pub(crate) struct Runtime {
     owners: ClientOwners,
     /// Runtimes by exact public client ID, in saved order.
     clients: BTreeMap<String, Client>,
+    /// Failed builds have no Client yet. A replacement row gets its own attempt.
+    build_retries: BTreeMap<u64, i64>,
     /// The merged, single-writer refresh coordinator.
     sync: sync::Combined,
     /// The host wake, applied to every worker that joins later.
@@ -136,6 +138,7 @@ impl Default for Runtime {
             factory: None,
             owners: ClientOwners::default(),
             clients: BTreeMap::new(),
+            build_retries: BTreeMap::new(),
             sync: sync::Combined::new(),
             wake: None,
         }
@@ -150,8 +153,6 @@ enum Step {
     Stale,
     /// The command was refused; the row now carries the reason.
     Refused,
-    /// The client cannot take the command yet; keep it for the next turn.
-    Defer(ClientCommand),
 }
 
 impl Runtime {
@@ -201,6 +202,7 @@ impl Runtime {
             .clients
             .values()
             .filter_map(|client| client.retry_at)
+            .chain(self.build_retries.values().copied())
             .min();
         match (self.sync.next_refresh_at(), retry) {
             (Some(fetch), Some(retry)) => Some(fetch.min(retry)),
@@ -209,12 +211,25 @@ impl Runtime {
     }
 
     /// What the merged runtimes know about protection.
-    pub(super) fn outlook(&self, now: i64) -> Outlook {
+    pub(super) fn outlook(&self, state: &State) -> Outlook {
         if self.sync.is_empty() {
             return Outlook::default();
         }
+        // A failed inventory never joins sync. Its selected calendars still count
+        // toward protection, even when there are no cached events to warn about.
+        let missing = state.accounts.iter().any(|account| {
+            account.enabled
+                && !state
+                    .account_client_id(&account.id)
+                    .and_then(|id| self.clients.get(id))
+                    .is_some_and(Client::attached)
+                && state
+                    .calendars
+                    .iter()
+                    .any(|calendar| calendar.account_id == account.id && calendar.selected)
+        });
         Outlook {
-            incomplete_coverage: self.sync.incomplete_coverage(now),
+            incomplete_coverage: missing || self.sync.incomplete_coverage(state.now.timestamp()),
             reconnect: self.sync.needs_reconnect(),
             sync_available: true,
         }
@@ -287,10 +302,24 @@ impl Runtime {
 
         // A listed client without a runtime, or with a row that was replaced under the same
         // public ID, is built from its saved configuration.
+        self.build_retries.retain(|instance, _| {
+            state
+                .edit
+                .google_clients
+                .iter()
+                .any(|row| row.instance == *instance)
+        });
         for id in state.settings.google_client_ids.clone() {
             let Some(instance) = state.google_client_mut(&id).map(|row| row.instance) else {
                 continue;
             };
+            if self
+                .build_retries
+                .get(&instance)
+                .is_some_and(|at| *at > state.now.timestamp())
+            {
+                continue;
+            }
             if self
                 .clients
                 .get(&id)
@@ -304,10 +333,20 @@ impl Runtime {
             if self.draining(&id) {
                 continue;
             }
-            if let Ok(built) = self.build(state, lifecycle::persisted(&id)) {
-                self.adopt(state, &id, built);
-                repaint = true;
+            match self.build(state, lifecycle::persisted(&id)) {
+                Ok(built) => self.adopt(state, &id, built),
+                Err(error) => {
+                    self.build_retries.insert(
+                        instance,
+                        state.now.timestamp().saturating_add(RETRY_SECONDS),
+                    );
+                    Self::row(state, &id, |row| {
+                        row.ready = false;
+                        row.status = Some(message(error).to_owned());
+                    });
+                }
             }
+            repaint = true;
         }
 
         repaint
@@ -337,6 +376,7 @@ impl Runtime {
             accounts.set_wake(wake.clone());
         }
         let instance = state.google_client_mut(id).map_or(0, |row| row.instance);
+        self.build_retries.remove(&instance);
         let started = accounts.recover();
         let retry_at = (!started).then(|| state.now.timestamp().saturating_add(RETRY_SECONDS));
         self.clients.insert(
@@ -467,23 +507,19 @@ impl Runtime {
 
     /// Applies the requests the reducer queued for one client each.
     ///
-    /// Commands are drained before the legacy effects, and a command whose client is busy
-    /// draining stays queued for the next turn instead of being lost.
+    /// The account worker queues requests while busy. A rejected send is terminal.
     fn drain_commands(&mut self, state: &mut State) -> bool {
         if state.edit.client_commands.is_empty() {
             return false;
         }
         let commands = std::mem::take(&mut state.edit.client_commands);
-        let mut deferred = Vec::new();
         let mut repaint = false;
         for command in commands {
             match self.command(state, command) {
                 Step::Done | Step::Refused => repaint = true,
                 Step::Stale => {}
-                Step::Defer(command) => deferred.push(command),
             }
         }
-        state.edit.client_commands = deferred;
         repaint
     }
 
@@ -621,11 +657,8 @@ impl Runtime {
             return Step::Stale;
         };
         if !client.accounts.remove(account.to_owned()) {
-            return Step::Defer(ClientCommand::Remove {
-                client: id.to_owned(),
-                instance,
-                account: account.to_owned(),
-            });
+            Self::status(state, id, REMOVE_FAILED);
+            return Step::Refused;
         }
         Self::status(state, id, "");
         Step::Done

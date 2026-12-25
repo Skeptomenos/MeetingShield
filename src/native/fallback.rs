@@ -36,8 +36,9 @@ pub const NAME: &str = "join-fallback";
 /// macOS `.floating` (`NSWindow.Level` 3).
 pub const LEVEL_FLOATING: isize = 3;
 
-/// macOS `.screenSaver` (1000) plus one, which clears every alert window.
-pub const LEVEL_ABOVE_ALERTS: isize = 1001;
+/// macOS `.screenSaver`, shared by compact and full-screen shields.
+pub const LEVEL_ALERT: isize = 1000;
+pub const LEVEL_ABOVE_ALERTS: isize = LEVEL_ALERT + 1;
 
 /// The level a visible fallback strip takes.
 pub fn level(above_alerts: bool) -> isize {

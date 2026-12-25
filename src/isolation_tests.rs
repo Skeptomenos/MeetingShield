@@ -501,7 +501,7 @@ fn the_demo_capabilities_record_instead_of_acting() {
                 browser: BrowserKind::Chrome,
                 profile: Some("profile-work".to_string()),
                 urgent: true,
-                intent: LaunchIntent::Agenda,
+                intent: LaunchIntent::Join(Box::new(state.event(STANDUP).unwrap().clone())),
             },
             Effect::SetLaunchAtLogin(true),
             Effect::PlayAlertSound { urgent: false },

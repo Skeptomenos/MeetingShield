@@ -21,6 +21,32 @@ const A: &str = "100000000001-alpha.apps.googleusercontent.com";
 const B: &str = "100000000002-beta.apps.googleusercontent.com";
 const HOLD: &str = "synthetic-hold-marker";
 
+#[test]
+fn failed_builds_retry_on_their_deadline_only() {
+    let (send, calls) = mpsc::channel();
+    let mut runtime = Runtime {
+        factory: Some(Box::new(move |_, _, _| {
+            send.send(()).unwrap();
+            Err(Error::Storage)
+        })),
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state.seed_google_clients_for_test(&[A], &[]);
+    let deadline = state.now.timestamp() + super::RETRY_SECONDS;
+    runtime.start(&mut state);
+    for _ in 0..5 {
+        runtime.poll(&mut state, &mut BTreeMap::new(), false);
+    }
+    assert_eq!(calls.try_iter().count(), 1);
+    assert_eq!(runtime.next_wake(), Some(deadline));
+    let row = state.google_client_mut(A).unwrap();
+    assert!(!row.ready && row.status.is_some());
+    state.now += chrono::Duration::seconds(super::RETRY_SECONDS);
+    runtime.poll(&mut state, &mut BTreeMap::new(), false);
+    assert_eq!(calls.try_iter().count(), 1);
+}
+
 /// A transport that never succeeds: these tests are about routing, not fetching.
 struct NoRead;
 
@@ -41,6 +67,7 @@ struct Answers {
     removals: Mutex<Vec<(String, String)>>,
     /// Clients whose next removal fails, and with which error.
     remove_errors: Mutex<BTreeMap<String, Error>>,
+    stop_on_remove: Mutex<bool>,
     /// Clients whose sign-in waits for a cancellation.
     hold: Mutex<BTreeSet<String>>,
     entered: Mutex<Option<Sender<()>>>,
@@ -116,6 +143,8 @@ impl Provider for Fake {
     }
 
     fn remove(&self, account: &str) -> Result<(), Error> {
+        let stop = *self.answers.stop_on_remove.lock().unwrap();
+        assert!(!stop, "synthetic worker loss");
         if let Some(error) = self
             .answers
             .remove_errors
@@ -764,6 +793,47 @@ fn a_confirmed_removal_drops_exactly_that_account_once() {
 }
 
 #[test]
+fn a_second_removal_after_worker_loss_is_refused_once() {
+    let mut harness = Harness::build(&[A], &[("acct-a", A)], |answers| {
+        *answers.stop_on_remove.lock().unwrap() = true;
+        answers
+            .inventories
+            .lock()
+            .unwrap()
+            .insert(A.into(), Ok(rows(&["acct-a"])));
+    });
+    harness.recovered();
+    let instance = harness.instance(A);
+    for attempt in 0..2 {
+        harness.state.dispatch(Action::RemoveClientAccount {
+            client: A.into(),
+            instance,
+            account: "acct-a".into(),
+        });
+        harness.state.dispatch(Action::ConfirmRemoveAccount);
+        harness.runtime.drain_commands(&mut harness.state);
+        if attempt == 0 {
+            let completion = harness
+                .runtime
+                .clients
+                .get_mut(A)
+                .unwrap()
+                .accounts
+                .settle()
+                .unwrap();
+            let now = harness.state.now.timestamp();
+            harness
+                .runtime
+                .complete(&mut harness.state, A, completion, now);
+        }
+        assert_eq!(harness.row(A).status.as_deref(), Some(super::REMOVE_FAILED));
+        harness.state.google_client_mut(A).unwrap().status = None;
+        assert!(harness.state.edit.client_commands.is_empty());
+        assert_eq!(harness.ids(), ["acct-a"]);
+    }
+}
+
+#[test]
 fn a_failed_removal_keeps_the_account_and_says_so() {
     let mut harness = Harness::build(&[A], &[("acct-a", A)], |answers| {
         answers
@@ -924,5 +994,5 @@ fn an_inert_runtime_ignores_every_request() {
     assert!(!runtime.poll(&mut state, &mut imports, false));
     assert!(!runtime.has_sync());
     assert_eq!(runtime.next_wake(), None);
-    assert!(!runtime.outlook(state.now.timestamp()).sync_available);
+    assert!(!runtime.outlook(&state).sync_available);
 }

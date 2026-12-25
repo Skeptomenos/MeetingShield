@@ -4,6 +4,23 @@ import Testing
 
 @Suite("Google Calendar mapping")
 struct GoogleCalendarMappingTests {
+    @Test("Only absent, null and empty summaries use the fallback title")
+    func mapsOptionalEventSummaries() throws {
+        let calendar = UserCalendar(id: "primary", accountID: "acct", accountDisplayName: "Account",
+                                    displayName: "Work", isPrimary: true, isSelected: true, colorHex: nil)
+        let data = Data("""
+        {"items":[
+          {"id":"missing","start":{"date":"2026-06-01"},"end":{"date":"2026-06-02"}},
+          {"id":"null","summary":null,"start":{"date":"2026-06-01"},"end":{"date":"2026-06-02"}},
+          {"id":"empty","summary":"","start":{"date":"2026-06-01"},"end":{"date":"2026-06-02"}},
+          {"id":"spaces","summary":"  ","start":{"date":"2026-06-01"},"end":{"date":"2026-06-02"}},
+          {"id":"title","summary":"  Review  ","start":{"date":"2026-06-01"},"end":{"date":"2026-06-02"}}
+        ]}
+        """.utf8)
+        let events = try GoogleCalendarMapper().mapEventList(data: data, calendar: calendar).events
+        #expect(events.map(\.title) == ["Untitled event", "Untitled event", "Untitled event", "  ", "  Review  "])
+    }
+
     @Test("Calendar access metadata survives mapping and storage without changing visibility", arguments: ["reader", "writerWithoutPrivateAccess", "freeBusyReader", "none", "futureRole"])
     func calendarAccessMetadataSurvivesMapping(role: String) throws {
         let data = Data("""

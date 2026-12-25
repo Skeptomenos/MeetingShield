@@ -579,12 +579,12 @@ impl Scheduler {
         let until = until.min(danger_point(meeting));
         for (key, member) in self.copy_targets(meeting) {
             let state = self.states.entry(key).or_default();
-            state.event_end = member.event_end;
-            state.material = None;
             if matches!(
                 state.suppression,
                 Suppression::None | Suppression::Snoozed { .. }
             ) {
+                state.event_end = member.event_end;
+                state.material = None;
                 state.suppression = Suppression::Snoozed { until };
             }
         }
@@ -2041,6 +2041,29 @@ mod tests {
             .calendar_settings
             .insert(calendar.to_string(), settings);
         preferences
+    }
+
+    #[test]
+    fn a_refused_snooze_preserves_the_entire_decision() {
+        let event = parsed_event();
+        let meeting = Scheduler::meeting_for_event(&event);
+        let prefs = permissive_preferences(&event.calendar);
+        for action in [
+            RestoredAction::Dismiss,
+            RestoredAction::Acknowledge,
+            RestoredAction::Mute,
+        ] {
+            let mut scheduler = Scheduler::default();
+            scheduler.reconcile_events(from_ref(&event), event.start - 60, &prefs);
+            scheduler.restore_scoped(&meeting, action, &event);
+            let before = serde_json::to_value(&scheduler).unwrap();
+            scheduler.snooze(&meeting, event.start - 30);
+            assert_eq!(
+                serde_json::to_value(&scheduler).unwrap(),
+                before,
+                "{action:?}"
+            );
+        }
     }
 
     #[test]

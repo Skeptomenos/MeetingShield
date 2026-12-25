@@ -940,9 +940,31 @@ fn a_failed_client_recovery_keeps_its_rows_and_its_peer_still_fetches() {
         occurrences(state, STUDIO) == 1 && occurrences(state, STUDIO_TWO) == 1
     });
 
+    assert!(
+        f.state.health.schedule.contains("selected calendars"),
+        "a successful peer cannot mask missing coverage: {:?}",
+        f.state.health
+    );
+    let mut excluded = f.state.clone();
+    for account in &mut excluded.accounts {
+        account.enabled = !matches!(account.id.as_str(), CLUB | CLUB_TWO);
+    }
+    assert!(!f.session.signals(&excluded).incomplete_coverage);
+    let mut deselected = f.state.clone();
+    for calendar in &mut deselected.calendars {
+        if matches!(calendar.account_id.as_str(), CLUB | CLUB_TWO) {
+            calendar.selected = false;
+        }
+    }
+    assert!(!f.session.signals(&deselected).incomplete_coverage);
+
     // The local store is repaired; that client's own retry recovers it.
     f.fake.client(CLIENT_B).allow_recovery();
     f.wait_for("client B's retry", |state, _| row(state, CLIENT_B).ready);
+    f.wait_ticks("client B's recovered meetings", |state, _| {
+        occurrences(state, CLUB) == 1 && occurrences(state, CLUB_TWO) == 1
+    });
+    assert!(!f.state.health.schedule.contains("selected calendars"));
     assert_eq!(
         row(&f.state, CLIENT_B).status,
         None,

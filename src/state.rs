@@ -1304,9 +1304,26 @@ pub struct EditBuffers {
 /// A browser launch can acknowledge only the occurrence captured by an alert or a retry.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LaunchIntent {
+    /// Legacy unbound requests are never authorized to open a meeting.
     Agenda,
+    AgendaAt(Box<Event>),
     Join(Box<Event>),
     Reopen(Box<Event>),
+}
+
+impl LaunchIntent {
+    /// Used before browser access and by both result consumers. Future agenda
+    /// meetings need not be due, but every launch must still name a live version.
+    pub(crate) fn is_current(&self, state: &State, event_id: &str) -> bool {
+        let captured = match self {
+            Self::Agenda => return false,
+            Self::AgendaAt(event) | Self::Join(event) | Self::Reopen(event) => event,
+        };
+        captured.end > state.now
+            && state
+                .event(event_id)
+                .is_some_and(|event| event.same_version(captured))
+    }
 }
 
 /// A choice for a single failed launch. Retrying never changes global preferences.
@@ -1790,9 +1807,7 @@ impl State {
         let Some(event) = self.event(event_id).cloned() else {
             return;
         };
-        if event.link().is_none_or(|link| link.url != *url)
-            || matches!(intent, LaunchIntent::Join(old) | LaunchIntent::Reopen(old) if !event.same_version(old))
-        {
+        if event.link().is_none_or(|link| link.url != *url) || !intent.is_current(self, event_id) {
             return;
         }
         let launch = BrowserSelection {
@@ -2494,7 +2509,7 @@ impl State {
     /// suppress a changed occurrence, a snoozed meeting, or a later selection.
     pub fn accept_launch(&mut self, intent: &LaunchIntent) -> bool {
         let captured = match intent {
-            LaunchIntent::Agenda => return false,
+            LaunchIntent::Agenda | LaunchIntent::AgendaAt(_) => return false,
             LaunchIntent::Join(event) | LaunchIntent::Reopen(event) => event.as_ref(),
         };
         if self.preview.is_alert()
@@ -2515,7 +2530,23 @@ impl State {
 
     /// True when snoozing the selected meeting is safe.
     pub fn can_snooze(&self, reminder: &Reminder) -> bool {
-        !reminder.snoozes.is_empty()
+        self.snooze_delay(reminder, self.settings.default_snooze)
+            .is_some()
+    }
+
+    pub(crate) fn snooze_delay(&self, reminder: &Reminder, requested: i64) -> Option<i64> {
+        let seconds = requested.min(Self::safe_seconds(&reminder.event, self.now));
+        (seconds > 0).then_some(seconds)
+    }
+
+    fn close_expired_choices(&mut self) {
+        if !self
+            .alert
+            .selected_reminder()
+            .is_some_and(|r| self.can_snooze(r))
+        {
+            self.alert.show_snoozes = false;
+        }
     }
 
     /// Rebuilds everything the engine derives, then keeps the alert list in step.
@@ -2597,7 +2628,7 @@ impl State {
                 if event.end <= now {
                     return None;
                 }
-                let snoozes = self.snoozes_for(&event);
+                let snoozes = Self::snoozes_for(&event, now);
                 Some(Reminder { event, snoozes })
             })
             .collect();
@@ -2635,6 +2666,7 @@ impl State {
         }
         self.alert.reminders = reminders;
         self.alert.selected = index;
+        self.close_expired_choices();
         if self.alert.is_empty() && self.surface == Surface::Alert && !self.preview.is_alert() {
             self.surface = Surface::Agenda;
             self.effect(Effect::Close(Surface::Alert));
@@ -2767,7 +2799,25 @@ impl State {
         self.now = now;
         self.month.today = now.date_naive();
         let closed = self.expire_fallbacks();
-        if !second_changed && !minute_changed && closed == 0 && !countdown_changed && !expanded {
+        // The last choice counts down to the safety cutoff, even between minute ticks.
+        let mut choices_changed = false;
+        for reminder in &mut self.alert.reminders {
+            let remaining = Self::safe_seconds(&reminder.event, now);
+            if reminder.snoozes.last().map_or(0, |choice| choice.seconds) != remaining {
+                reminder.snoozes = Self::snoozes_for(&reminder.event, now);
+                choices_changed = true;
+            }
+        }
+        if choices_changed {
+            self.close_expired_choices();
+        }
+        if !second_changed
+            && !minute_changed
+            && closed == 0
+            && !countdown_changed
+            && !expanded
+            && !choices_changed
+        {
             return false;
         }
         if minute_changed || wake_passed {
@@ -2775,6 +2825,7 @@ impl State {
         }
         // Strips expire on their own ten-second clock, independent of the alert pipeline.
         minute_changed
+            || choices_changed
             || expanded
             || closed > 0
             || countdown_changed
@@ -2906,9 +2957,9 @@ impl State {
                     return;
                 };
                 self.effect(Effect::OpenMeeting {
-                    intent: LaunchIntent::Agenda,
                     url: event.link().map(|link| link.url.clone()),
-                    event_id: event.id,
+                    event_id: event.id.clone(),
+                    intent: LaunchIntent::AgendaAt(Box::new(event)),
                     browser: self.settings.browser.browser,
                     profile: self.settings.browser.profile.clone(),
                     urgent: false,
@@ -2953,12 +3004,12 @@ impl State {
                 let Some(reminder) = self.alert.selected_reminder().cloned() else {
                     return;
                 };
-                if !self.can_snooze(&reminder) {
-                    return;
-                }
-                let seconds = choice
+                let requested = choice
                     .map(|c| c.seconds)
                     .unwrap_or(self.settings.default_snooze);
+                let Some(seconds) = self.snooze_delay(&reminder, requested) else {
+                    return;
+                };
                 let until = (self.now + Duration::seconds(seconds)).timestamp();
                 self.engine.snooze(&reminder.event, until);
                 self.alert.show_snoozes = false;
@@ -3015,16 +3066,16 @@ impl State {
                 // Reconciliation compares against this exact pre-action set.
                 let visible = self.alert.reminders.clone();
                 let default = self.settings.default_snooze;
-                let until = (self.now + Duration::seconds(default)).timestamp();
                 let mut snoozed = false;
                 for reminder in visible {
-                    if reminder.snoozes.is_empty() {
+                    let Some(seconds) = self.snooze_delay(&reminder, default) else {
                         continue;
-                    }
+                    };
+                    let until = (self.now + Duration::seconds(seconds)).timestamp();
                     self.engine.snooze(&reminder.event, until);
                     self.effect(Effect::Schedule {
                         event_id: reminder.event.id,
-                        seconds: default,
+                        seconds,
                     });
                     snoozed = true;
                 }
@@ -3667,15 +3718,19 @@ impl State {
         }
     }
 
-    fn snoozes_for(&self, event: &Event) -> Vec<SnoozeChoice> {
-        // Swift `availableSnoozeChoices`: nothing at or past the danger point.
-        let danger = event.start - Duration::seconds(10);
-        if self.now >= danger {
+    fn safe_seconds(event: &Event, now: DateTime<Local>) -> i64 {
+        ((event.start - now).num_seconds() - 10).max(0)
+    }
+
+    fn snoozes_for(event: &Event, now: DateTime<Local>) -> Vec<SnoozeChoice> {
+        let remaining = Self::safe_seconds(event, now);
+        if remaining == 0 {
             return Vec::new();
         }
         let mut choices: Vec<SnoozeChoice> = [30_i64, 60, 120, 300]
             .into_iter()
-            .filter(|seconds| self.now + Duration::seconds(*seconds) <= danger)
+            // The final "until" choice already owns the exact cutoff and its button key.
+            .filter(|seconds| *seconds < remaining)
             .map(|seconds| SnoozeChoice {
                 label: short_label(seconds),
                 seconds,
@@ -3683,7 +3738,7 @@ impl State {
             .collect();
         choices.push(SnoozeChoice {
             label: "Until 10s before".to_string(),
-            seconds: (danger - self.now).num_seconds().max(1),
+            seconds: remaining,
         });
         choices
     }
@@ -4642,6 +4697,62 @@ mod tests {
             !s.settings.has_client_configuration,
             "no client configuration is bundled, so clearing the id clears the flag"
         );
+    }
+
+    #[test]
+    fn snooze_choices_expire_between_minute_ticks_without_blocking_compact() {
+        for count in [1, 2] {
+            let mut s = state();
+            s.events.truncate(count);
+            for event in &mut s.events {
+                event.start = s.now + Duration::seconds(25);
+            }
+            s.refresh();
+            assert_eq!(s.alert.count(), count);
+            s.dispatch(Action::ToggleSnoozes);
+            assert!(s.alert.show_snoozes);
+            assert!(s.advance(s.now + Duration::milliseconds(14_001)));
+            assert!(!s.alert.show_snoozes);
+            assert!(!s.alert.any_snoozable());
+            for action in [Action::Snooze(None), Action::SnoozeAll] {
+                assert!(
+                    !s.dispatch(action)
+                        .iter()
+                        .any(|e| matches!(e, Effect::Schedule { .. }))
+                );
+            }
+            s.dispatch(Action::ToggleCompact);
+            assert!(crate::alerts::shows_compact(&s));
+        }
+    }
+
+    #[test]
+    fn countdown_never_duplicates_a_fixed_snooze_button() {
+        let s = state();
+        let mut event = s.events[0].clone();
+        for seconds in [30, 60, 120, 300] {
+            event.start = s.now + Duration::seconds(seconds + 10);
+            let choices = State::snoozes_for(&event, s.now);
+            assert_eq!(choices.iter().filter(|c| c.seconds == seconds).count(), 1);
+        }
+    }
+
+    #[test]
+    fn snooze_effects_use_the_remaining_safe_delay() {
+        for action in [Action::Snooze(None), Action::SnoozeAll] {
+            let mut s = state();
+            s.events.truncate(1);
+            s.events[0].start = s.now + Duration::seconds(25);
+            s.refresh();
+            s.advance(s.now + Duration::seconds(12));
+            let effects = s.dispatch(action);
+            assert!(
+                effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Schedule { seconds: 3, .. })),
+                "{effects:?}"
+            );
+        }
     }
 
     #[test]

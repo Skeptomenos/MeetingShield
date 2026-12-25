@@ -366,11 +366,7 @@ pub fn apply_launch_results(state: &mut State, report: &OutcomeReport) -> Launch
         };
         // A late browser reply must not create an actionable strip for
         // a different version of the same provider id.
-        if let LaunchIntent::Join(captured) | LaunchIntent::Reopen(captured) = intent
-            && !state
-                .event(event_id)
-                .is_some_and(|event| event.same_version(captured))
-        {
+        if !intent.is_current(state, event_id) {
             continue;
         }
 
@@ -384,7 +380,8 @@ pub fn apply_launch_results(state: &mut State, report: &OutcomeReport) -> Launch
                 LaunchIntent::Join(_) | LaunchIntent::Reopen(_) => {
                     !update_strip(state, event_id, strip)
                 }
-                LaunchIntent::Agenda => strip.is_warning(),
+                LaunchIntent::AgendaAt(_) => strip.is_warning(),
+                LaunchIntent::Agenda => false,
             };
             if show {
                 state.show_fallback(strip.clone());
@@ -432,7 +429,6 @@ fn apply(
     state: &State,
     effect: Effect,
 ) -> (Outcome, Option<FallbackState>) {
-    let _ = state;
     match effect {
         Effect::SaveSettings => (capabilities.persist(Persisted::Settings), None),
         Effect::SaveReminders => (capabilities.persist(Persisted::Reminders), None),
@@ -447,8 +443,11 @@ fn apply(
             browser,
             profile,
             urgent,
-            ..
+            intent,
         } => {
+            if !intent.is_current(state, &event_id) {
+                return (Outcome::Refused("meeting changed or ended"), None);
+            }
             let strip = open_meeting(
                 capabilities,
                 &event_id,
@@ -784,7 +783,7 @@ mod tests {
             Effect::PlayAlertSound { urgent: false },
             Effect::OpenNotificationSettings,
             Effect::OpenMeeting {
-                intent: LaunchIntent::Agenda,
+                intent: LaunchIntent::Join(Box::new(state.events[0].clone())),
                 event_id: "standup-2026-09-14".to_string(),
                 url: Some("https://meet.google.com/abc-defg-hij".to_string()),
                 browser: BrowserKind::Chrome,
@@ -871,7 +870,7 @@ mod tests {
             &capabilities,
             &state,
             vec![Effect::OpenMeeting {
-                intent: LaunchIntent::Agenda,
+                intent: LaunchIntent::Join(Box::new(state.events[2].clone())),
                 event_id: "one-on-one-2026-09-14".to_string(),
                 url: None,
                 browser: BrowserKind::SystemDefault,
@@ -1329,10 +1328,128 @@ mod tests {
     // that does not open leaves every reminder alerting and writes no reminder state. The
     // acknowledgement follows a confirmed success and is bound to the occurrence the launch
     // was for, never to the current selection.
-    //
-    // These are the class-wide regressions. They are written before the fix: `Action::Join`
-    // currently dismisses the selected meeting as it queues the launch, so the assertions
-    // below fail today and must pass once the reducer stops acknowledging optimistically.
+
+    #[test]
+    fn unbound_agenda_requests_cannot_open_meetings_or_block_calendar_navigation() {
+        let mut state = crate::demo::state();
+        let mut effects = state.dispatch(Action::OpenEvent(state.events[0].id.clone()));
+        let Effect::OpenMeeting { intent, .. } = &mut effects[0] else {
+            panic!("expected an agenda meeting");
+        };
+        *intent = LaunchIntent::Agenda;
+        effects.extend(state.dispatch(Action::OpenNewEvent));
+        let services = DemoServices::new();
+        let report = run(&services, &state, effects);
+        assert!(services.recorded().is_empty());
+        assert!(report.strips.is_empty());
+        assert_eq!(report.carried.len(), 2);
+        assert!(report.carried[0].outcome.refused());
+        assert!(
+            matches!(&report.carried[1].effect, Effect::OpenUrl { url, .. }
+            if url == "https://calendar.google.com/calendar/render?action=TEMPLATE")
+        );
+        assert!(matches!(
+            report.carried[1].outcome,
+            Outcome::Refused("demo: no host URL opens")
+        ));
+    }
+
+    #[test]
+    fn agenda_click_rechecks_before_open_and_before_applying_a_late_result() {
+        for expired in [false, true] {
+            let mut state = crate::demo::state();
+            state.settings.ask_on_browser_failure = true;
+            state.settings.browser.browser = BrowserKind::SystemDefault;
+            state.settings.browser.profile = None;
+            let event = &mut state.events[0];
+            event.start += chrono::Duration::hours(2);
+            event.end += chrono::Duration::hours(2);
+            let id = event.id.clone();
+            state.refresh();
+            assert!(!state.derived.due.contains(&id));
+            let effects = state.dispatch(Action::OpenEvent(id.clone()));
+            let services = DemoServices::new();
+            let mut report = run(&services, &state, effects.clone());
+            assert!(!services.recorded().is_empty());
+            assert!(report.strips[0].error.is_none());
+            assert!(!apply_launch_results(&mut state, &report).changed());
+
+            if expired {
+                state.now = state.events[0].end;
+            } else {
+                // A replacement may reuse both provider ID and conference URL.
+                state.events[0].start += chrono::Duration::minutes(1);
+            }
+            let services = DemoServices::new();
+            let stale = run(&services, &state, effects);
+            assert!(
+                services.recorded().is_empty(),
+                "stale agenda open, expired={expired}"
+            );
+            assert!(stale.strips.is_empty());
+            assert!(stale.carried[0].outcome.refused());
+
+            let carried = &mut report.carried[0];
+            let strip = carried.strip.as_mut().unwrap();
+            strip.error = Some("late failure".into());
+            state.browser_result(&carried.effect, strip);
+            assert!(state.warnings.browser_failure.is_none());
+            let status = state.warnings.status.clone();
+            assert!(!apply_launch_results(&mut state, &report).changed());
+            assert_eq!(state.warnings.status, status);
+            let strip = report.carried[0].strip.as_mut().unwrap();
+            strip.error = None;
+            strip.warning = Some("late warning".into());
+            apply_launch_results(&mut state, &report);
+            assert!(state.fallbacks.is_empty());
+        }
+    }
+
+    #[test]
+    fn queued_join_and_reopen_recheck_the_occurrence_before_browser_access() {
+        for action in [Action::Join, Action::FallbackOpenAgain] {
+            let mut state = crate::demo::state();
+            state.show_fallback(crate::demo::fallback());
+            let effects = state.dispatch(action);
+            let id = effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::OpenMeeting { event_id, .. } => Some(event_id.clone()),
+                    _ => None,
+                })
+                .expect("fixture queues a meeting");
+            let services = DemoServices::new();
+            let current = run(&services, &state, effects.clone());
+            assert_eq!(current.strips.len(), 1);
+            assert!(!services.recorded().is_empty());
+
+            let now = state.now;
+            state.now = state.event(&id).unwrap().end;
+            let expired = DemoServices::new();
+            assert!(run(&expired, &state, effects.clone()).strips.is_empty());
+            assert!(expired.recorded().is_empty());
+            assert!(!apply_launch_results(&mut state, &current).changed());
+            state.now = now;
+
+            state
+                .events
+                .iter_mut()
+                .find(|e| e.id == id)
+                .unwrap()
+                .links
+                .clear();
+            let services = DemoServices::new();
+            let stale = run(&services, &state, effects);
+            assert!(
+                services.recorded().is_empty(),
+                "stale browser call for {id}"
+            );
+            assert!(stale.strips.is_empty());
+            assert!(stale.carried.iter().any(|c| c.outcome.refused()));
+            assert!(!apply_launch_results(&mut state, &stale).changed());
+            assert!(!apply_launch_results(&mut state, &current).changed());
+        }
+    }
 
     #[test]
     fn a_queued_join_acknowledges_nothing_and_persists_nothing() {
@@ -1373,16 +1490,16 @@ mod tests {
             &state,
             vec![
                 Effect::OpenMeeting {
-                    intent: LaunchIntent::Agenda,
-                    event_id: "occurrence-a".to_string(),
-                    url: Some("https://meet.google.com/aaa-bbbb-ccc".to_string()),
+                    intent: LaunchIntent::Join(Box::new(state.events[0].clone())),
+                    event_id: state.events[0].id.clone(),
+                    url: Some(state.events[0].link().unwrap().url.clone()),
                     browser: BrowserKind::SystemDefault,
                     profile: None,
                     urgent: true,
                 },
                 Effect::OpenMeeting {
-                    intent: LaunchIntent::Agenda,
-                    event_id: "occurrence-b".to_string(),
+                    intent: LaunchIntent::Join(Box::new(state.events[2].clone())),
+                    event_id: state.events[2].id.clone(),
                     url: None,
                     browser: BrowserKind::SystemDefault,
                     profile: None,
@@ -1392,13 +1509,19 @@ mod tests {
         );
 
         assert_eq!(report.strips.len(), 2, "one result per launch");
-        assert_eq!(report.strips[0].event_id.as_deref(), Some("occurrence-a"));
+        assert_eq!(
+            report.strips[0].event_id.as_ref(),
+            Some(&state.events[0].id)
+        );
         assert!(
             report.strips[0].error.is_none(),
             "the first launch opened: {:?}",
             report.strips[0]
         );
-        assert_eq!(report.strips[1].event_id.as_deref(), Some("occurrence-b"));
+        assert_eq!(
+            report.strips[1].event_id.as_ref(),
+            Some(&state.events[2].id)
+        );
         assert!(
             report.strips[1].error.is_some(),
             "a meeting without a link is a visible failure, not a success"
@@ -1416,9 +1539,9 @@ mod tests {
             &capabilities,
             &state,
             vec![Effect::OpenMeeting {
-                intent: LaunchIntent::Agenda,
-                event_id: "occurrence-a".to_string(),
-                url: Some("https://meet.google.com/aaa-bbbb-ccc".to_string()),
+                intent: LaunchIntent::Join(Box::new(state.events[0].clone())),
+                event_id: state.events[0].id.clone(),
+                url: Some(state.events[0].link().unwrap().url.clone()),
                 browser: BrowserKind::Chrome,
                 profile: Some("profile-deleted".to_string()),
                 urgent: true,
@@ -1436,8 +1559,8 @@ mod tests {
             &capabilities,
             &state,
             vec![Effect::OpenMeeting {
-                intent: LaunchIntent::Agenda,
-                event_id: "occurrence-b".to_string(),
+                intent: LaunchIntent::Join(Box::new(state.events[2].clone())),
+                event_id: state.events[2].id.clone(),
                 url: None,
                 browser: BrowserKind::Chrome,
                 profile: None,
